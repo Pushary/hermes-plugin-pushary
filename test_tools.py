@@ -192,6 +192,10 @@ class PusharyGateTests(unittest.TestCase):
         config = patch.object(pushary_plugin.host, "_config", return_value={})
         config.start()
         self.addCleanup(config.stop)
+        budget = patch.object(pushary_plugin.host, "gate_budget_seconds", return_value=0.3)
+        budget.start()
+        self.addCleanup(budget.stop)
+        pushary_plugin.gate._questions.clear()
 
     def test_configured_gate_blocks_when_no_api_key_is_available(self):
         missing_config = str(Path(__file__).parent / "missing-pushary-config.json")
@@ -206,27 +210,27 @@ class PusharyGateTests(unittest.TestCase):
     def test_gate_blocks_when_the_approval_service_errors(self):
         env = {"PUSHARY_GATE_TOOLS": "shell", "PUSHARY_API_KEY": "test-key"}
         failures = (
-            json.dumps({"error": "service unavailable"}),
-            json.dumps({"answered": False, "status": "pending"}),
+            {"error": "service unavailable"},
+            {"answered": False, "status": "pending"},
         )
         for failure in failures:
             with self.subTest(failure=failure), patch.dict(os.environ, env), patch.object(
-                pushary_plugin.tools, "pushary_ask", return_value=failure
+                pushary_plugin.api, "ask_user", return_value=failure
             ):
                 result = pushary_plugin._on_pre_tool_call(tool_name="shell", args={"cmd": "deploy"})
 
             self.assertEqual(result["action"], "block")
 
     def test_gate_blocks_when_cancellation_reconciliation_errors(self):
-        handoff = json.dumps({
+        handoff = {
             "correlationId": "q1",
             "answered": False,
             "status": "pending",
             "handoffAction": "cancel_then_ask_in_current_client",
-        })
+        }
         env = {"PUSHARY_GATE_TOOLS": "shell", "PUSHARY_API_KEY": "test-key"}
         with patch.dict(os.environ, env), patch.object(
-            pushary_plugin.tools, "pushary_ask", return_value=handoff
+            pushary_plugin.api, "ask_user", return_value=handoff
         ), patch.object(
             pushary_plugin.api, "cancel_question", return_value={"cancelled": False}
         ), patch.object(
@@ -237,15 +241,15 @@ class PusharyGateTests(unittest.TestCase):
         self.assertEqual(result["action"], "block")
 
     def test_stop_handoff_blocks_without_cancelling_or_polling(self):
-        stopped = json.dumps({
+        stopped = {
             "correlationId": "q1",
             "answered": False,
             "status": "unavailable",
             "handoffAction": "stop",
-        })
+        }
         env = {"PUSHARY_GATE_TOOLS": "shell", "PUSHARY_API_KEY": "test-key"}
         with patch.dict(os.environ, env), patch.object(
-            pushary_plugin.tools, "pushary_ask", return_value=stopped
+            pushary_plugin.api, "ask_user", return_value=stopped
         ), patch.object(pushary_plugin.api, "cancel_question") as cancel, patch.object(
             pushary_plugin.api, "wait_for_answer"
         ) as poll:
@@ -256,15 +260,15 @@ class PusharyGateTests(unittest.TestCase):
         self.assertEqual(result["action"], "block")
 
     def test_immediate_handoff_cancels_before_blocking_the_gated_tool(self):
-        handoff = json.dumps({
+        handoff = {
             "correlationId": "q1",
             "answered": False,
             "status": "pending",
             "handoffAction": "cancel_then_ask_in_current_client",
-        })
+        }
         env = {"PUSHARY_GATE_TOOLS": "shell", "PUSHARY_API_KEY": "test-key"}
         with patch.dict(os.environ, env), patch.object(
-            pushary_plugin.tools, "pushary_ask", return_value=handoff
+            pushary_plugin.api, "ask_user", return_value=handoff
         ) as ask, patch.object(
             pushary_plugin.api, "cancel_question", return_value={"cancelled": True}
         ) as cancel, patch.object(pushary_plugin.api, "wait_for_answer") as poll:
@@ -277,15 +281,15 @@ class PusharyGateTests(unittest.TestCase):
         self.assertIn("blocked", result["message"])
 
     def test_cancellation_race_honors_the_winning_phone_approval(self):
-        handoff = json.dumps({
+        handoff = {
             "correlationId": "q1",
             "answered": False,
             "status": "pending",
             "handoffAction": "cancel_then_ask_in_current_client",
-        })
+        }
         env = {"PUSHARY_GATE_TOOLS": "shell", "PUSHARY_API_KEY": "test-key"}
         with patch.dict(os.environ, env), patch.object(
-            pushary_plugin.tools, "pushary_ask", return_value=handoff
+            pushary_plugin.api, "ask_user", return_value=handoff
         ), patch.object(
             pushary_plugin.api, "cancel_question", return_value={"cancelled": False}
         ), patch.object(
@@ -299,15 +303,15 @@ class PusharyGateTests(unittest.TestCase):
         self.assertIsNone(result)
 
     def test_terminal_cancellation_handoff_blocks_without_polling(self):
-        handoff = json.dumps({
+        handoff = {
             "correlationId": "q1",
             "answered": False,
             "status": "pending",
             "handoffAction": "cancel_then_ask_in_current_client",
-        })
+        }
         env = {"PUSHARY_GATE_TOOLS": "shell", "PUSHARY_API_KEY": "test-key"}
         with patch.dict(os.environ, env), patch.object(
-            pushary_plugin.tools, "pushary_ask", return_value=handoff
+            pushary_plugin.api, "ask_user", return_value=handoff
         ), patch.object(
             pushary_plugin.api,
             "cancel_question",

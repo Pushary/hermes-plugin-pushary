@@ -81,7 +81,7 @@ from its own virtualenv. There, you can install the package with that
 virtualenv's Python and add `pushary` to `plugins.enabled`:
 
 ```bash
-~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.13
+~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.14
 ```
 
 ## Setup
@@ -227,10 +227,11 @@ The panel source is `desktop-src/plugin.ts`, TypeScript compiled to
 `pushary_plugin/desktop_contract.py`. `desktop-src/contract-fixtures/` is what
 the Python side produces, and the TypeScript tests parse those same files.
 
-## Per-tool gating (without the transport)
+## Per-tool gating
 
 To gate specific tools rather than Hermes' dangerous-command set, set
-`PUSHARY_GATE_TOOLS`. This runs inside the `pre_tool_call` hook.
+`PUSHARY_GATE_TOOLS`. This runs inside the `pre_tool_call` hook
+and asks Pushary directly, also when Pushary is the approval transport and when Hermes's approvals are off.
 
 ```bash
 hermes config set PUSHARY_GATE_TOOLS terminal,write_file
@@ -241,12 +242,17 @@ hermes gateway restart
 `hermes config set` saves both in `~/.hermes/.env`, which a gateway running as a
 service also loads. An `export` in your shell profile reaches only a Hermes you
 start from that shell.
+On a gateway that serves several profiles, a profile's list adds
+to the list the gateway was started with; it never removes a tool from it.
 
 | Outcome | Result |
 |---------|--------|
 | You approve | Tool runs |
 | You deny | Tool is blocked, the agent is told why |
-| No answer in the window | Tool is blocked (fail-closed) |
+| No answer yet | The call is blocked and the question stays open for up to 10 minutes. The agent is told to make the same call again, which collects the answer |
+| No answer by the end of the turn | The question is withdrawn and the tool stays blocked, even if you approve at the same moment |
+| You answer after 10 minutes | The answer does not count. The question is withdrawn at the next gated call or at the end of the turn |
+| Your mode is In agent or Notify only, or phone asks are paused | Tool is blocked (fail-closed), and the agent is told how to unlock it |
 | Pushary unreachable / no API key | Tool is blocked (fail-closed) |
 
 When no phone, browser, or Slack channel is connected, Pushary says so on the create call rather than waiting, and the gate blocks with that as the reason instead of something that reads like a refusal.
@@ -259,10 +265,6 @@ Raising `plugins.hook_callback_timeout` raises the window; the plugin reads it
 and follows. A Hermes old enough to have no callback timeout at all runs the hook
 to completion, and there the plugin uses the full window rather than shortening
 it for a deadline that does not exist.
-
-When both are configured the transport wins: the hook escalates to Hermes' own
-approval gate, which gets the full 300-second window and the once/session/always
-choices, instead of holding a 30-second hook open on a network call.
 
 ## Container terminal backends
 
@@ -293,9 +295,7 @@ plugin logs one warning with that command. It cannot tell whether a plugin
 backend such as `singularity` or `sprites` skips the check, so it stays quiet
 there; `npx -y pushary@latest doctor` names it.
 
-For an escalated per-tool gate, **Always allow** creates a standing rule for the
-whole tool name, covering its future calls with different arguments. Choose
-**Allow once** when only the displayed call is authorized.
+Each gated call is a plain yes or no. An answer covers one call with exactly those arguments, in the turn that asked.
 
 ## Auto-notifications
 

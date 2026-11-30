@@ -1,12 +1,17 @@
+import contextvars
+import http.server
 import inspect
+import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import pushary_plugin as plugin
-from pushary_plugin import approval, approval_coverage, approval_ledger, desktop_contract, host, installation
+from pushary_plugin import api, approval, approval_coverage, approval_ledger, desktop_contract, gate, host, identity, installation
 
 SANDBOX_HERMES_HOME = tempfile.TemporaryDirectory(prefix="pushary-hermes-home-")
 
@@ -75,6 +80,156 @@ BOUNDS_HOOKS = HOOK_TIMEOUTS is not None
 requires_bounded_hooks = unittest.skipUnless(
     BOUNDS_HOOKS, "this Hermes runs plugin hooks to completion"
 )
+
+
+class _SlowPushary:
+    def __init__(self, create_seconds, answer_seconds):
+        self.created = 0
+        answered_at = time.monotonic() + answer_seconds
+        slow = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["params"]
+                if call["name"] == "ask_user":
+                    slow.created += 1
+                    time.sleep(create_seconds)
+                reply = {"correlationId": "c1", "answered": False, "nextAction": "wait_for_answer"}
+                if call["name"] == "wait_for_answer" and time.monotonic() >= answered_at:
+                    reply = {"answered": True, "value": "yes"}
+                body = json.dumps({"result": {"content": [{"text": json.dumps(reply)}]}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                return None
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@requires_hermes
+class GatedCallContractTest(unittest.TestCase):
+    PENDING = {"correlationId": "c1", "answered": False, "nextAction": "wait_for_answer"}
+
+    def setUp(self):
+        gate._questions.clear()
+        gate._ended_turns.clear()
+        self.addCleanup(gate._questions.clear)
+        self.addCleanup(gate._ended_turns.clear)
+
+    def _hermes(self):
+        manager = hermes_plugins.PluginManager()
+        manager._hooks["pre_tool_call"] = [plugin._on_pre_tool_call]
+        return manager
+
+    def test_a_gated_call_is_asked_on_the_phone_and_the_same_call_collects_the_answer(self):
+        config = {"security": {"approval": {"transport": "pushary"}}, "approvals": {"mode": "off"}}
+        call = {"tool_name": "terminal", "args": {"command": "ls"}, "session_id": "s1"}
+        hermes = self._hermes()
+        with mock.patch.dict(os.environ, {"PUSHARY_GATE_TOOLS": "terminal", "PUSHARY_API_KEY": "pk_test.sk_test"}), \
+                mock.patch.object(host, "_config", return_value=config), \
+                mock.patch.object(host, "gate_budget_seconds", return_value=0.3), \
+                mock.patch.object(api, "ask_user", return_value=self.PENDING) as ask, \
+                mock.patch.object(api, "wait_for_answer", return_value=self.PENDING) as wait:
+            blocked = hermes.invoke_hook("pre_tool_call", **call, tool_call_id="t1")
+            wait.return_value = {"answered": True, "value": "yes"}
+            allowed = hermes.invoke_hook("pre_tool_call", **call, tool_call_id="t2")
+        self.assertEqual([directive["action"] for directive in blocked], ["block"])
+        self.assertEqual(allowed, [])
+        self.assertEqual(ask.call_count, 1)
+
+    @requires_bounded_hooks
+    def test_an_approval_slower_than_the_hook_limit_is_collected_and_never_suppresses_the_next_tool(self):
+        limit = 1.0
+        server = _SlowPushary(create_seconds=2.0, answer_seconds=3.0)
+        self.addCleanup(server.close)
+        call = {"tool_name": "terminal", "args": {"command": "ls"}, "session_id": "s1", "turn_id": "t1"}
+        hermes = self._hermes()
+        with mock.patch.dict(os.environ, {"PUSHARY_GATE_TOOLS": "terminal", "PUSHARY_API_KEY": "pk_test.sk_test"}), \
+                mock.patch.object(host, "_config", return_value={"plugins": {"hook_callback_timeout": limit}}), \
+                mock.patch.object(hermes_plugins, "_resolve_hook_callback_timeout", return_value=limit), \
+                mock.patch.object(api, "BASE_URL", server.url):
+            first = hermes.invoke_hook("pre_tool_call", **call, tool_call_id="c1")
+            unrelated = hermes.invoke_hook("pre_tool_call", tool_name="read_file", args={}, session_id="s1", tool_call_id="c2")
+            retries = 0
+            while hermes.invoke_hook("pre_tool_call", **call, tool_call_id=f"r{retries}") and retries < 20:
+                retries += 1
+        self.assertIn("exactly the same arguments", first[0]["message"])
+        self.assertEqual(unrelated, [])
+        self.assertLess(retries, 20)
+        self.assertEqual(server.created, 1)
+
+    def test_a_gated_question_uses_the_profile_that_raised_it_and_its_own_wait(self):
+        from agent import secret_scope
+
+        seen = []
+
+        def ask(question, **fields):
+            seen.append((api._configured_key(), identity.session_id()))
+            return {"correlationId": "c1", "answered": True, "value": "yes"}
+
+        def turn(home):
+            secret_scope.set_multiplex_context(True)
+            secret_scope.set_secret_scope(
+                {"PUSHARY_API_KEY": "work.key", "PUSHARY_GATE_TOOLS": "write_file", "PUSHARY_GATE_TIMEOUT_MS": "7000"},
+                profile_home=home)
+            return plugin._requested_gate_seconds(), plugin._on_pre_tool_call("write_file", {"path": "a"}, "s-work", "t1")
+
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, {"PUSHARY_API_KEY": "launch.key"}), \
+                mock.patch.object(api, "ask_user", ask), \
+                mock.patch.object(secret_scope, "serves_routed_profile", return_value=True):
+            result = contextvars.copy_context().run(turn, home)
+        self.assertEqual(result, (7.0, None))
+        self.assertEqual(seen, [("work.key", "s-work")])
+
+    def test_a_profile_nobody_bound_is_never_read_as_an_empty_list(self):
+        from agent import secret_scope
+
+        def unbound():
+            secret_scope.set_multiplex_context(True)
+            return host.read_profile_setting("PUSHARY_GATE_TOOLS")
+
+        with self.assertRaises(secret_scope.UnscopedSecretError):
+            contextvars.copy_context().run(unbound)
+
+    def test_an_approval_uses_the_profile_that_raised_it(self):
+        from agent import secret_scope
+        from hermes_cli.approval_transport import ApprovalRequest, invoke_approval_transport
+
+        seen = {}
+
+        def ask(**fields):
+            seen.update(key=api._configured_key(), session=fields["session_id"])
+            return {"correlationId": "c1", "answered": True, "value": "Allow once"}
+
+        def turn(home):
+            secret_scope.set_multiplex_context(True)
+            secret_scope.set_secret_scope(
+                {"PUSHARY_API_KEY": "work.key", "PUSHARY_GATE_TOOLS": "write_file"}, profile_home=home)
+            request = ApprovalRequest.create(
+                command="rm", description="d", pattern_key="k", pattern_keys=("k",), session_key="sk", surface="cli",
+                allow_session=True, allow_permanent=True, timeout_seconds=20)
+            plugin._on_pre_approval_request(
+                surface=plugin.PUSHARY_TRANSPORT_SURFACE, request_id=request.request_id, session_id="s-work")
+            return plugin._gated_tools(), invoke_approval_transport(approval.present, request, timeout_seconds=20)
+
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, {"PUSHARY_API_KEY": "launch.key", "PUSHARY_GATE_TOOLS": "terminal"}), \
+                mock.patch.object(api, "ask_user", side_effect=ask), \
+                mock.patch.object(secret_scope, "serves_routed_profile", return_value=True):
+            gated, result = contextvars.copy_context().run(turn, home)
+        self.assertEqual(gated, {"terminal", "write_file"})
+        self.assertEqual((result.choice, result.failure), ("once", None))
+        self.assertEqual(seen, {"key": "work.key", "session": "s-work"})
 
 
 @requires_hermes
@@ -242,12 +397,6 @@ class ApprovalTransportContractTest(unittest.TestCase):
         decision = request.respond("once")
         self.assertEqual(decision.request_id, request.request_id)
         self.assertEqual(decision.request_digest, request.digest)
-
-    def test_the_plugin_rule_label_we_unwrap_is_still_the_hosts_wording(self):
-        from tools import approval as hermes_approval
-
-        source = inspect.getsource(hermes_approval.request_tool_approval)
-        self.assertIn(approval.PLUGIN_RULE_MARKER, source)
 
     def test_the_config_keys_we_read_are_the_ones_the_host_reads(self):
         from tools.approval_context import _get_approval_transport_config

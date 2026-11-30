@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import contextvars
+import hashlib
+import json
+import threading
+import time
+from collections import deque
+from typing import Callable, Deque, List, Literal, Mapping, NamedTuple, Optional
+
+from . import api, cancellation, identity, installation
+
+ANSWER_WINDOW_SECONDS = 600.0
+CREATE_TIMEOUT_SECONDS = 30.0
+REQUEST_GRACE_SECONDS = 2.0
+MIN_POLL_SECONDS = 1.0
+POLL_PAUSE_SECONDS = 1.0
+LATE_ANSWER_POLL_MS = 1000
+ENDED_TURN_LIMIT = 256
+WAIT_FOR_ANSWER = "wait_for_answer"
+
+Verdict = Literal["allowed", "denied", "undeliverable", "handed_back", "waiting", "unapproved"]
+ALLOWED: Verdict = "allowed"
+DENIED: Verdict = "denied"
+UNDELIVERABLE: Verdict = "undeliverable"
+HANDED_BACK: Verdict = "handed_back"
+WAITING: Verdict = "waiting"
+UNAPPROVED: Verdict = "unapproved"
+
+Answer = Mapping[str, object]
+Ask = Callable[[], Answer]
+
+
+class GatedCall(NamedTuple):
+    home: str
+    session_id: str
+    turn_id: str
+    tool_name: str
+    arguments: str
+
+
+class Turn(NamedTuple):
+    home: str
+    turn_id: str
+
+
+class Question:
+    def __init__(self, call: GatedCall) -> None:
+        self.call = call
+        self.opened_monotonic = time.monotonic()
+        self.opened_wall = time.time()
+        self.correlation_id = ""
+        self.claimed = True
+        self.outcome: Optional[Verdict] = None
+        self.withdrawn = threading.Event()
+        self.step_finished = threading.Event()
+        self.step_finished.set()
+
+    def has_expired(self) -> bool:
+        elapsed = max(time.monotonic() - self.opened_monotonic, time.time() - self.opened_wall)
+        return elapsed >= ANSWER_WINDOW_SECONDS
+
+
+_questions: List[Question] = []
+_ended_turns: Deque[Turn] = deque(maxlen=ENDED_TURN_LIMIT)
+_lock = threading.Lock()
+
+
+def gated_call(session_id: Optional[str], turn_id: Optional[str], tool_name: str, args: object) -> GatedCall:
+    encoded = json.dumps(args, sort_keys=True, ensure_ascii=True, default=repr)
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return GatedCall(str(installation.hermes_home()), str(session_id or ""), str(turn_id or ""), tool_name, digest)
+
+
+def is_same_call(asked: GatedCall, retried: GatedCall) -> bool:
+    if (asked.home, asked.tool_name, asked.arguments) != (retried.home, retried.tool_name, retried.arguments):
+        return False
+    if asked.turn_id or retried.turn_id:
+        return asked.turn_id == retried.turn_id
+    return bool(asked.session_id) and asked.session_id == retried.session_id
+
+
+def belongs_to_turn(call: GatedCall, home: str, session_id: str, turn_id: str) -> bool:
+    if call.home != home:
+        return False
+    if turn_id and call.turn_id:
+        return call.turn_id == turn_id
+    return bool(session_id) and call.session_id == session_id
+
+
+def can_be_retried(call: GatedCall) -> bool:
+    return bool(call.turn_id or call.session_id)
+
+
+def _may_still_be_answered(answer: Answer) -> bool:
+    if answer.get("error"):
+        return True
+    return answer.get("nextAction") == WAIT_FOR_ANSWER and not answer.get("handoffAction")
+
+
+def _could_not_be_read(answer: Answer) -> bool:
+    return not answer.get("answered") and answer.get("status") == cancellation.UNAVAILABLE_STATUS
+
+
+def _answered_verdict(answer: Answer) -> Verdict:
+    return ALLOWED if api.is_affirmative(answer.get("value")) else DENIED
+
+
+def _hand_back_verdict(answer: Answer) -> Verdict:
+    if answer.get("noDevices"):
+        return UNDELIVERABLE
+    return HANDED_BACK if answer.get("handoffAction") else UNAPPROVED
+
+
+def _withdraw_unless_answered(correlation_id: str, hand_back: Verdict) -> Verdict:
+    result = cancellation.classify_cancellation(api.cancel_question(correlation_id))
+    if result in (cancellation.WITHDRAWN_BY_THIS_CALL, cancellation.CANCELLED_UNPROVEN):
+        return hand_back
+    if result != cancellation.NOT_PENDING:
+        return UNAPPROVED
+    late = api.wait_for_answer(correlation_id, LATE_ANSWER_POLL_MS)
+    return _answered_verdict(late) if late.get("answered") else UNAPPROVED
+
+
+def _outcome_of(correlation_id: str, answer: Answer) -> Optional[Verdict]:
+    if answer.get("answered"):
+        return _answered_verdict(answer)
+    if _may_still_be_answered(answer):
+        return None
+    if answer.get("handoffAction") == cancellation.STOP_HANDOFF:
+        return UNAPPROVED
+    return _withdraw_unless_answered(correlation_id, _hand_back_verdict(answer))
+
+
+def _cancel_quietly(correlation_ids: List[str]) -> None:
+    for correlation_id in correlation_ids:
+        try:
+            api.cancel_question(correlation_id)
+        except Exception:
+            continue
+
+
+def _in_background(name: str, target: Callable[..., None], *args: object) -> threading.Thread:
+    worker = threading.Thread(target=contextvars.copy_context().run, args=(target, *args), name=name, daemon=True)
+    worker.start()
+    return worker
+
+
+def _withdraw(should_withdraw: Callable[[Question], bool], ended: Optional[Turn] = None) -> Optional[threading.Thread]:
+    with _lock:
+        if ended is not None:
+            _ended_turns.append(ended)
+        withdrawn = [question for question in _questions if should_withdraw(question)]
+        _questions[:] = [question for question in _questions if question not in withdrawn]
+        for question in withdrawn:
+            question.withdrawn.set()
+        correlation_ids = [question.correlation_id for question in withdrawn if question.correlation_id]
+    if not correlation_ids:
+        return None
+    return _in_background("pushary-gate-withdraw", _cancel_quietly, correlation_ids)
+
+
+def _is_stale(question: Question) -> bool:
+    return not question.claimed and question.has_expired()
+
+
+def _claim(call: GatedCall) -> Optional[Question]:
+    with _lock:
+        if call.turn_id and Turn(call.home, call.turn_id) in _ended_turns:
+            return None
+        for question in _questions:
+            if not question.claimed and is_same_call(question.call, call):
+                question.claimed = True
+                return question
+        opened = Question(call)
+        _questions.append(opened)
+        return opened
+
+
+def _open(question: Question, ask: Ask) -> Optional[Verdict]:
+    answer = ask()
+    correlation_id = str(answer.get("correlationId") or "")
+    if answer.get("error") or not correlation_id:
+        return UNAPPROVED
+    with _lock:
+        question.correlation_id = correlation_id
+        withdrawn = question.withdrawn.is_set()
+    if withdrawn:
+        _cancel_quietly([correlation_id])
+        return UNAPPROVED
+    return _outcome_of(correlation_id, answer)
+
+
+def _poll(question: Question, deadline: float) -> Optional[Verdict]:
+    while not question.withdrawn.is_set() and time.monotonic() < deadline:
+        wait = max(MIN_POLL_SECONDS, deadline - time.monotonic() - REQUEST_GRACE_SECONDS)
+        try:
+            answer = api.wait_for_answer(question.correlation_id, int(wait * 1000))
+            outcome = None if _could_not_be_read(answer) else _outcome_of(question.correlation_id, answer)
+        except Exception:
+            outcome = None
+        if outcome is not None:
+            return outcome
+        question.withdrawn.wait(min(POLL_PAUSE_SECONDS, max(0.0, deadline - time.monotonic())))
+    return None
+
+
+def _advance(question: Question, ask: Ask, deadline: float) -> None:
+    try:
+        outcome = None if question.correlation_id else _open(question, ask)
+        question.outcome = outcome if outcome is not None else _poll(question, deadline)
+    except Exception:
+        question.outcome = UNAPPROVED
+    finally:
+        question.step_finished.set()
+
+
+def _start_step(question: Question, ask: Ask, deadline: float) -> None:
+    if question.outcome is not None or not question.step_finished.is_set():
+        return
+    question.step_finished.clear()
+    context = contextvars.copy_context()
+    context.run(identity.bind_only_session, question.call.session_id)
+    threading.Thread(target=context.run, args=(_advance, question, ask, deadline),
+                     name="pushary-gate-question", daemon=True).start()
+
+
+def _collect(question: Question) -> Verdict:
+    with _lock:
+        if question.withdrawn.is_set():
+            return UNAPPROVED
+        if question.outcome is None and can_be_retried(question.call) and not question.has_expired():
+            question.claimed = False
+            return WAITING
+        if question.outcome is not None and not question.has_expired():
+            _questions.remove(question)
+            return question.outcome
+    _withdraw(lambda open_question: open_question is question)
+    return UNAPPROVED
+
+
+def _may_still_be_decided(question: Question) -> bool:
+    return question.outcome is None and not question.withdrawn.is_set() and not question.has_expired()
+
+
+def decide(call: GatedCall, budget_seconds: float, ask: Ask) -> Verdict:
+    deadline = time.monotonic() + budget_seconds
+    question = _claim(call)
+    if question is None:
+        return UNAPPROVED
+    try:
+        _withdraw(_is_stale)
+        _await_step(question, ask, deadline)
+    except Exception:
+        _withdraw(lambda open_question: open_question is question)
+        raise
+    return _collect(question)
+
+
+def _await_step(question: Question, ask: Ask, deadline: float) -> None:
+    while _may_still_be_decided(question) and time.monotonic() < deadline:
+        _start_step(question, ask, deadline)
+        question.step_finished.wait(max(0.0, deadline - time.monotonic()))
+
+
+def withdraw_turn(session_id: Optional[str], turn_id: Optional[str] = None) -> Optional[threading.Thread]:
+    home = str(installation.hermes_home())
+
+    def ended(question: Question) -> bool:
+        return belongs_to_turn(question.call, home, str(session_id or ""), str(turn_id or ""))
+
+    return _withdraw(ended, Turn(home, str(turn_id)) if turn_id else None)

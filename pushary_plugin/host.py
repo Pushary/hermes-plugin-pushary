@@ -6,7 +6,6 @@ HOOK_TIMEOUT_DEFAULT_SECONDS = 30.0
 HOOK_TIMEOUT_MAX_SECONDS = 600.0
 
 GATE_HEADROOM_SECONDS = 5.0
-GATE_MIN_SECONDS = 5.0
 GATE_MAX_SECONDS = 55.0
 
 # The last Hermes that runs a pre_tool_call callback to completion. Anything
@@ -42,6 +41,21 @@ def profile_secret(name):
         return get_secret(name) or None
     except Exception:
         return None
+
+
+def read_profile_setting(name):
+    try:
+        from agent.secret_scope import get_secret
+    except ImportError:
+        return os.environ.get(name) or None
+    return get_secret(name) or None
+
+
+def profile_setting(name):
+    try:
+        return read_profile_setting(name)
+    except Exception:
+        return os.environ.get(name) or None
 
 
 def hermes_version_label():
@@ -129,12 +143,10 @@ def gate_budget_seconds(requested_seconds):
     if not bounds_pre_tool_call():
         return max(1.0, min(float(requested_seconds), GATE_MAX_SECONDS))
     timeout = hook_callback_timeout_seconds()
-    ceiling = (
-        GATE_MAX_SECONDS
-        if timeout <= 0
-        else max(GATE_MIN_SECONDS, timeout - GATE_HEADROOM_SECONDS)
-    )
-    return max(1.0, min(float(requested_seconds), ceiling, GATE_MAX_SECONDS))
+    if timeout <= 0:
+        return max(1.0, min(float(requested_seconds), GATE_MAX_SECONDS))
+    headroom = min(GATE_HEADROOM_SECONDS, timeout / 2)
+    return min(max(1.0, float(requested_seconds)), timeout - headroom, GATE_MAX_SECONDS)
 
 
 def terminal_config():

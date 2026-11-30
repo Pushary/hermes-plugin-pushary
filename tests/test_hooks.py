@@ -1,3 +1,4 @@
+import contextvars
 import json
 import os
 import threading
@@ -9,8 +10,9 @@ from pathlib import Path
 from unittest import mock
 
 import pushary_plugin as plugin
-from pushary_plugin import api, approval, history, host, identity, installation, tools
+from pushary_plugin import api, approval, gate, history, host, identity, installation, tools
 
+REAL_GATE_BUDGET = host.gate_budget_seconds
 SANDBOX_HERMES_HOME = tempfile.TemporaryDirectory(prefix="pushary-hermes-home-")
 
 
@@ -73,6 +75,7 @@ class FakeRequest:
         self.timeout_seconds = timeout_seconds
         self.allowed_choices = allowed
         self.responded = None
+        self.request_id = "request-1"
 
     def respond(self, choice):
         self.responded = choice
@@ -84,6 +87,58 @@ def reset_state():
     plugin._last_turn.update(completed=False, interrupted=False)
     plugin._plugin_activity.update(attempted=True)
     identity.forget_session()
+    gate._questions.clear()
+    gate._ended_turns.clear()
+
+
+class _FakePushary:
+    def __init__(self, reply):
+        self.reply = reply
+        self.ask_delay = 0
+        self.asked, self.cancelled, self.sessions, self.cancel_sessions, self.answers = [], [], [], [], {}
+
+    def __enter__(self):
+        self._patch = mock.patch.multiple(
+            api, ask_user=self._ask, wait_for_answer=self._wait, cancel_question=self._cancel)
+        self._patch.start()
+        return self
+
+    def __exit__(self, *_):
+        self._patch.stop()
+
+    def _ask(self, question, **fields):
+        time.sleep(self.ask_delay)
+        correlation_id = f"c{len(self.asked) + 1}"
+        self.asked.append(correlation_id)
+        self.sessions.append(identity.session_id())
+        return {"correlationId": correlation_id, **self.reply, **self._answer(correlation_id, {})}
+
+    def _answer(self, correlation_id, otherwise):
+        answer = self.answers.get(correlation_id, otherwise)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def _wait(self, correlation_id, timeout_ms):
+        time.sleep(0.02)
+        return self._answer(correlation_id, PreToolCallTest.PENDING)
+
+    def _cancel(self, correlation_id):
+        self.cancelled.append(correlation_id)
+        self.cancel_sessions.append(identity.session_id())
+        return {"cancelled": True}
+
+    def _eventually(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert condition()
+
+    def wait_until_asked(self):
+        self._eventually(lambda: self.asked)
+
+    def wait_until_cancelled(self, correlation_id):
+        self._eventually(lambda: correlation_id in self.cancelled)
 
 
 class RegistrationTest(unittest.TestCase):
@@ -103,7 +158,7 @@ class RegistrationTest(unittest.TestCase):
         self.assertEqual(
             ctx.hooks,
             ["pre_llm_call", "pre_tool_call", "post_tool_call", "on_session_start",
-             "on_session_end", "on_session_finalize", "post_approval_response"],
+             "on_session_end", "on_session_finalize", "pre_approval_request", "post_approval_response"],
         )
 
     def test_registers_the_approval_transport_and_prompt_section(self):
@@ -139,6 +194,15 @@ class GateBudgetTest(unittest.TestCase):
             budget = host.gate_budget_seconds(55.0)
         self.assertLess(budget, 30.0)
         self.assertEqual(budget, 25.0)
+
+    def test_the_wait_always_ends_before_the_host_limit(self):
+        for limit, budget in ((30, 25), (10, 5), (5, 2.5), (1, 0.5)):
+            with mock.patch.object(host, "_config", return_value={"plugins": {"hook_callback_timeout": limit}}):
+                self.assertEqual(host.gate_budget_seconds(55), budget)
+
+    def test_a_shorter_requested_wait_is_used_whole(self):
+        with mock.patch.object(host, "_config", return_value={}):
+            self.assertEqual(host.gate_budget_seconds(10), 10)
 
     def test_a_raised_host_timeout_raises_the_budget(self):
         config = {"plugins": {"hook_callback_timeout": 120}}
@@ -186,12 +250,22 @@ class PreToolCallTest(unittest.TestCase):
         self.addCleanup(os.environ.pop, "PUSHARY_API_KEY", None)
         self.addCleanup(os.environ.pop, "PUSHARY_GATE_TOOLS", None)
 
+        budget = mock.patch.object(host, "gate_budget_seconds", return_value=0.3)
+        budget.start()
+        self.addCleanup(budget.stop)
+        plugin._known_gated_tools.clear()
+
+    def _enter(self, fake):
+        fake.__enter__()
+        self.addCleanup(fake.__exit__)
+        return fake
+
     def _ask(self, response):
         captured = {}
 
-        def fake_ask(params, **kwargs):
-            captured.update(params)
-            return json.dumps({"correlationId": "c1", **response})
+        def fake_ask(question, **fields):
+            captured.update(fields)
+            return {"correlationId": "c1", **response}
 
         return captured, fake_ask
 
@@ -203,37 +277,47 @@ class PreToolCallTest(unittest.TestCase):
         os.environ["PUSHARY_GATE_TOOLS"] = ""
         self.assertIsNone(plugin._on_pre_tool_call(tool_name="terminal", args={}))
 
-    def test_the_wait_never_exceeds_the_host_hook_budget(self):
-        captured, fake_ask = self._ask({"answered": True, "value": "yes"})
-        with mock.patch.object(tools, "pushary_ask", fake_ask), \
-                mock.patch.object(host, "bounds_pre_tool_call", return_value=True), \
-                mock.patch.object(host, "_config", return_value={}):
-            plugin._on_pre_tool_call(tool_name="terminal", args={"command": "rm -rf x"})
-        self.assertEqual(captured["timeout_ms"], 25000)
-        self.assertLess(captured["timeout_ms"], host.HOOK_TIMEOUT_DEFAULT_SECONDS * 1000)
+    def test_the_gate_returns_inside_the_host_limit_however_slow_pushary_is(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
 
-    def test_the_question_is_asked_in_one_round_trip(self):
+        def slow_ask(question, **fields):
+            release.wait(10)
+            return {"correlationId": "c1", **self.PENDING}
+
+        for limit in (1, 1.5):
+            config = {"plugins": {"hook_callback_timeout": limit}}
+            with self.subTest(limit), mock.patch.object(api, "ask_user", slow_ask), \
+                    mock.patch.object(host, "bounds_pre_tool_call", return_value=True), \
+                    mock.patch.object(host, "gate_budget_seconds", REAL_GATE_BUDGET), \
+                    mock.patch.object(host, "_config", return_value=config):
+                started = time.monotonic()
+                result = self._gated({"command": str(limit)})
+                self.assertLess(time.monotonic() - started, limit)
+            self.assertIn("exactly the same arguments", result["message"])
+
+    def test_the_question_is_created_without_holding_the_request_open(self):
         captured, fake_ask = self._ask({"answered": True, "value": "yes"})
-        with mock.patch.object(tools, "pushary_ask", fake_ask), \
-                mock.patch.object(api, "wait_for_answer", side_effect=AssertionError("server already waited")):
+        with mock.patch.object(api, "ask_user", fake_ask):
             plugin._on_pre_tool_call(tool_name="terminal", args={})
-        self.assertTrue(captured["wait"])
+        self.assertFalse(captured["wait"])
+        self.assertEqual(captured["create_timeout_seconds"], gate.CREATE_TIMEOUT_SECONDS)
 
     def test_an_approval_lets_the_tool_run(self):
         _, fake_ask = self._ask({"answered": True, "value": "yes"})
-        with mock.patch.object(tools, "pushary_ask", fake_ask):
+        with mock.patch.object(api, "ask_user", fake_ask):
             self.assertIsNone(plugin._on_pre_tool_call(tool_name="terminal", args={}))
 
     def test_a_denial_blocks_and_says_who_denied_it(self):
         _, fake_ask = self._ask({"answered": True, "value": "no"})
-        with mock.patch.object(tools, "pushary_ask", fake_ask):
+        with mock.patch.object(api, "ask_user", fake_ask):
             result = plugin._on_pre_tool_call(tool_name="terminal", args={})
         self.assertEqual(result["action"], "block")
         self.assertIn("Denied from Pushary", result["message"])
 
     def test_no_answer_blocks(self):
         _, fake_ask = self._ask({"answered": False, "timedOut": True})
-        with mock.patch.object(tools, "pushary_ask", fake_ask), \
+        with mock.patch.object(api, "ask_user", fake_ask), \
                 mock.patch.object(api, "cancel_question", return_value={"cancelled": True}):
             result = plugin._on_pre_tool_call(tool_name="terminal", args={})
         self.assertEqual(result["action"], "block")
@@ -245,7 +329,7 @@ class PreToolCallTest(unittest.TestCase):
             "nextAction": "ask_in_current_client",
             "handoffAction": "cancel_then_ask_in_current_client",
         })
-        with mock.patch.object(tools, "pushary_ask", fake_ask), \
+        with mock.patch.object(api, "ask_user", fake_ask), \
                 mock.patch.object(api, "cancel_question", return_value={"cancelled": True}) as cancel:
             result = plugin._on_pre_tool_call(tool_name="terminal", args={})
         self.assertEqual(result["action"], "block")
@@ -257,7 +341,7 @@ class PreToolCallTest(unittest.TestCase):
             "answered": False,
             "handoffAction": "cancel_then_ask_in_current_client",
         })
-        with mock.patch.object(tools, "pushary_ask", fake_ask), \
+        with mock.patch.object(api, "ask_user", fake_ask), \
                 mock.patch.object(api, "cancel_question", return_value={"handoffAction": "stop"}), \
                 mock.patch.object(api, "wait_for_answer", side_effect=AssertionError("must not re-poll")):
             result = plugin._on_pre_tool_call(tool_name="terminal", args={})
@@ -268,38 +352,361 @@ class PreToolCallTest(unittest.TestCase):
             "answered": False,
             "handoffAction": "cancel_then_ask_in_current_client",
         })
-        with mock.patch.object(tools, "pushary_ask", fake_ask), \
+        with mock.patch.object(api, "ask_user", fake_ask), \
                 mock.patch.object(api, "cancel_question", return_value={"cancelled": False}), \
                 mock.patch.object(api, "wait_for_answer", return_value={"answered": True, "value": "yes"}):
             self.assertIsNone(plugin._on_pre_tool_call(tool_name="terminal", args={}))
 
     def test_a_missing_api_key_blocks_rather_than_calling_pushary(self):
         os.environ.pop("PUSHARY_API_KEY")
-        with mock.patch.object(tools, "pushary_ask", side_effect=AssertionError("must not call")):
+        with mock.patch.object(api, "ask_user", side_effect=AssertionError("must not call")):
             result = plugin._on_pre_tool_call(tool_name="terminal", args={})
         self.assertEqual(result["action"], "block")
 
-    def test_the_selected_transport_takes_over_the_gate(self):
+    def test_the_phone_is_asked_even_when_pushary_is_the_approval_transport(self):
         config = {"security": {"approval": {"transport": "pushary"}}}
+        _, fake_ask = self._ask({"answered": True, "value": "yes"})
         with mock.patch.object(host, "_config", return_value=config), \
-                mock.patch.object(tools, "pushary_ask", side_effect=AssertionError("must not call")):
-            result = plugin._on_pre_tool_call(tool_name="terminal", args={})
-        self.assertEqual(result["action"], "approve")
-        self.assertEqual(result["rule_key"], "terminal")
+                mock.patch.object(api, "ask_user", side_effect=fake_ask) as ask:
+            self.assertIsNone(plugin._on_pre_tool_call(tool_name="terminal", args={"command": "ls"}))
+        self.assertEqual(ask.call_count, 1)
 
-    def test_the_escalation_carries_the_args_the_host_gate_cannot_see(self):
-        config = {"security": {"approval": {"transport": "pushary"}}}
-        with mock.patch.object(host, "_config", return_value=config), \
-                mock.patch.object(plugin, "_redact_outbound_text", side_effect=str):
-            result = plugin._on_pre_tool_call(
-                tool_name="terminal", args={"command": "rm -rf /tmp/build"}
-            )
-        self.assertIn("rm -rf /tmp/build", result["message"])
-        self.assertLessEqual(len(result["message"]), 500)
+    PENDING = {"answered": False, "status": "pending", "nextAction": "wait_for_answer"}
+    APPROVED = {"answered": True, "value": "yes"}
+    REFUSED = {"answered": True, "value": "no"}
+
+    def _gated(self, args=None, session="s1", tool="terminal", turn=None):
+        return plugin._on_pre_tool_call(
+            tool_name=tool, args=args or {"command": "deploy"}, session_id=session, turn_id=turn)
+
+    def _pushary(self, reply=None):
+        return self._enter(_FakePushary(reply or self.PENDING))
+
+    def test_an_unanswered_call_is_asked_once_and_the_same_call_collects_the_answer(self):
+        pushary = self._pushary()
+        first = self._gated()
+        self.assertIn("exactly the same arguments", first["message"])
+        self.assertEqual(self._gated()["action"], "block")
+        pushary.answers["c1"] = self.APPROVED
+        self.assertIsNone(self._gated())
+        self.assertEqual((pushary.asked, pushary.cancelled), (["c1"], []))
+
+    def test_an_answer_that_arrives_while_nobody_waits_is_collected_by_the_retry(self):
+        pushary = self._pushary()
+        pushary.ask_delay = 0.5
+        self.assertIn("exactly the same arguments", self._gated()["message"])
+        pushary.answers["c1"] = self.APPROVED
+        time.sleep(0.6)
+        self.assertIsNone(self._gated())
+        self.assertEqual(pushary.asked, ["c1"])
+
+    def test_one_answer_allows_one_call(self):
+        pushary = self._pushary()
+        self._gated()
+        pushary.answers.update(c1=self.APPROVED, c2=self.REFUSED)
+        self.assertIsNone(self._gated())
+        self.assertIn("Denied", self._gated()["message"])
+        self.assertEqual(pushary.asked, ["c1", "c2"])
+
+    def test_parallel_identical_calls_never_share_an_answer(self):
+        pushary = self._pushary()
+        pushary.answers.update(c1=self.APPROVED, c2=self.REFUSED)
+        barrier, results = threading.Barrier(2), []
+
+        def call():
+            barrier.wait()
+            results.append(self._gated())
+
+        threads = [threading.Thread(target=call) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(sorted(pushary.asked), ["c1", "c2"])
+        self.assertEqual(sorted(result is None for result in results), [False, True])
+
+    def test_an_answer_never_covers_another_call_tool_session_turn_or_profile(self):
+        others = ({"args": {"command": "deploy --force"}}, {"args": {"command": object()}}, {"tool": "write_file"},
+                  {"session": "s2"}, {"turn": "t2"})
+        for other in others:
+            with self.subTest(other):
+                gate._questions.clear()
+                pushary = self._pushary()
+                self._gated(**({"args": {"command": object()}} if "args" in other else {}))
+                pushary.answers.update(c1=self.APPROVED, c2=self.REFUSED)
+                self.assertIn("Denied", self._gated(**other)["message"])
+        gate._questions.clear()
+        pushary = self._pushary()
+        self._gated()
+        pushary.answers.update(c1=self.APPROVED, c2=self.REFUSED)
+        with mock.patch.object(installation, "hermes_home", return_value=Path("/another/profile")):
+            self.assertIn("Denied", self._gated()["message"])
+
+    def test_a_call_without_a_session_is_never_matched_to_another_call(self):
+        pushary = self._pushary()
+        self.assertIn("was not obtained", self._gated(session=None)["message"])
+        pushary.wait_until_cancelled("c1")
+        pushary.answers.update(c1=self.APPROVED, c2=self.REFUSED)
+        self.assertIn("Denied", self._gated(session=None)["message"])
+
+    def test_the_question_names_the_session_that_raised_it(self):
+        pushary = self._pushary(self.APPROVED)
+        identity.remember_session("another")
+        with mock.patch.object(identity, "remember_session"):
+            self._gated(session="s1")
+            self._gated(session=None)
+        self.assertEqual(pushary.sessions, ["s1", None])
+
+    def test_an_answer_after_the_window_never_allows(self):
+        for clock in ("monotonic", "time"):
+            with self.subTest(clock):
+                gate._questions.clear()
+                pushary = self._pushary()
+                self._gated()
+                pushary.answers["c1"] = self.APPROVED
+                real = getattr(time, clock)
+                with mock.patch.object(gate.time, clock, side_effect=lambda: real() + gate.ANSWER_WINDOW_SECONDS + 1):
+                    self.assertIn("was not obtained", self._gated()["message"])
+                pushary.wait_until_cancelled("c1")
+                self.assertEqual(gate._questions, [])
+
+    def test_an_approval_that_lands_after_the_window_during_a_wait_never_allows(self):
+        pushary = self._pushary()
+
+        def late(correlation_id, timeout_ms):
+            time.sleep(0.2)
+            return self.APPROVED
+
+        with mock.patch.object(gate, "ANSWER_WINDOW_SECONDS", 0.1), mock.patch.object(api, "wait_for_answer", late):
+            self.assertIn("was not obtained", self._gated()["message"])
+        pushary.wait_until_cancelled("c1")
+
+    def test_a_hand_back_wins_over_an_instruction_to_keep_waiting(self):
+        pushary = self._pushary({**self.PENDING, "handoffAction": "cancel_then_ask_in_current_client"})
+        self.assertIn("change the mode", self._gated()["message"])
+        self.assertEqual(pushary.cancelled, ["c1"])
+
+    def test_only_pusharys_own_approvals_keep_a_requester_and_only_until_answered(self):
+        plugin._on_pre_approval_request(surface="cli", request_id="r0", session_id="s1")
+        plugin._on_pre_approval_request(surface=plugin.PUSHARY_TRANSPORT_SURFACE, request_id="r1", session_id="s1")
+        self.assertEqual(list(approval._requesters), ["r1"])
+        plugin._on_post_approval_response(choice="deny", surface=plugin.PUSHARY_TRANSPORT_SURFACE, request_id="r1")
+        self.assertEqual(list(approval._requesters), [])
+
+    def test_a_question_nobody_collects_is_withdrawn_at_the_next_gated_call(self):
+        pushary = self._pushary()
+        self._gated()
+        gate._questions[0].opened_monotonic -= gate.ANSWER_WINDOW_SECONDS
+        pushary.answers["c2"] = self.REFUSED
+        self._gated({"command": "other"})
+        pushary.wait_until_cancelled("c1")
+
+    def test_a_lost_connection_while_waiting_never_allows_and_keeps_the_question(self):
+        pushary = self._pushary()
+        self._gated()
+        for failure in ({"error": "offline"}, RuntimeError("offline")):
+            pushary.answers["c1"] = failure
+            started = time.monotonic()
+            self.assertIn("exactly the same arguments", self._gated()["message"])
+            self.assertGreater(time.monotonic() - started, 0.2)
+        pushary.answers["c1"] = self.REFUSED
+        self.assertIn("Denied", self._gated()["message"])
+        self.assertEqual(pushary.asked, ["c1"])
+
+    def test_a_question_that_could_not_be_created_blocks(self):
+        for failure in ({"error": "offline"}, {"answered": True, "value": "yes", "correlationId": ""},
+                        {"error": "offline", "correlationId": "c1", "answered": True, "value": "yes"}):
+            with self.subTest(failure), mock.patch.object(api, "ask_user", return_value=failure):
+                self.assertIn("was not obtained", self._gated()["message"])
+        with mock.patch.object(api, "ask_user", side_effect=RuntimeError("boom")):
+            self.assertIn("was not obtained", self._gated()["message"])
+        with mock.patch.object(gate, "decide", side_effect=RuntimeError("boom")):
+            self.assertIn("was not obtained", self._gated()["message"])
+
+    def test_a_stop_while_waiting_blocks_without_cancelling(self):
+        pushary = self._pushary()
+        self._gated()
+        pushary.answers["c1"] = {"answered": False, "status": "cancelled", "handoffAction": "stop"}
+        self.assertIn("was not obtained", self._gated()["message"])
+        self.assertEqual((pushary.cancelled, gate._questions), ([], []))
+
+    def test_a_mode_that_does_not_ask_the_phone_says_how_to_unlock_the_tool(self):
+        self._pushary({"answered": False, "status": "terminal", "handoffAction": "cancel_then_ask_in_current_client"})
+        message = self._gated()["message"]
+        self.assertIn("change the mode", message)
+        self.assertIn("PUSHARY_GATE_TOOLS", message)
+
+    def test_the_end_of_a_turn_withdraws_only_that_sessions_questions(self):
+        pushary = self._pushary()
+        self._gated(session="s1")
+        self._gated(session="s2")
+        with mock.patch.object(api, "is_configured", return_value=False):
+            plugin._on_session_end(session_id="s1")
+        pushary.wait_until_cancelled("c1")
+        self.assertEqual([question.call.session_id for question in gate._questions], ["s2"])
+        with mock.patch.object(api, "is_configured", return_value=False):
+            plugin._on_session_finalize(session_id="s2")
+        pushary.wait_until_cancelled("c2")
+
+    def test_the_end_of_a_turn_leaves_another_profiles_question_open(self):
+        pushary = self._pushary()
+        self._gated()
+        with mock.patch.object(installation, "hermes_home", return_value=Path("/another/profile")):
+            self.assertIsNone(gate.withdraw_turn("s1"))
+        self.assertEqual(pushary.cancelled, [])
+
+    def test_a_turn_whose_session_id_changed_still_collects_and_withdraws(self):
+        pushary = self._pushary()
+        self._gated(session="parent", turn="t1")
+        self._gated(session="child", turn="t1")
+        self.assertEqual(pushary.asked, ["c1"])
+        with mock.patch.object(api, "is_configured", return_value=False):
+            plugin._on_session_end(session_id="child", turn_id="t1")
+        pushary.wait_until_cancelled("c1")
+
+    def test_a_call_that_starts_after_its_turn_ended_is_blocked_without_asking(self):
+        pushary = self._pushary(self.APPROVED)
+        with mock.patch.object(api, "is_configured", return_value=False):
+            plugin._on_session_end(session_id="s1", turn_id="t1")
+        self.assertIn("was not obtained", self._gated(turn="t1")["message"])
+        self.assertEqual(pushary.asked, [])
+        self.assertIsNone(self._gated(turn="t2"))
+        with mock.patch.object(installation, "hermes_home", return_value=Path("/another/profile")):
+            self.assertIsNone(self._gated(turn="t1"))
+
+    def test_the_end_of_a_turn_leaves_another_turn_of_the_session_waiting(self):
+        pushary = self._pushary()
+        self._gated(turn="main")
+        self.assertIsNone(gate.withdraw_turn("s1", "other"))
+        pushary.answers["c1"] = self.APPROVED
+        self.assertIsNone(self._gated(turn="main"))
+
+    def test_the_session_decides_when_only_one_side_names_a_turn(self):
+        for asked_in, ended in (("t1", None), (None, "t1")):
+            with self.subTest(asked_in=asked_in):
+                gate._questions.clear()
+                pushary = self._pushary()
+                self._gated(turn=asked_in)
+                self.assertIsNone(gate.withdraw_turn("another", ended))
+                gate.withdraw_turn("s1", ended).join(5)
+                self.assertEqual(pushary.cancelled, ["c1"])
+                gate._ended_turns.clear()
+
+    def test_the_memory_of_ended_turns_is_bounded(self):
+        for turn in range(gate.ENDED_TURN_LIMIT + 5):
+            gate.withdraw_turn("s1", f"t{turn}")
+        self.assertEqual(len(gate._ended_turns), gate.ENDED_TURN_LIMIT)
+
+    def test_an_unavailable_reply_keeps_the_question(self):
+        pushary = self._pushary()
+        self._gated()
+        pushary.answers["c1"] = {"answered": False, "status": "unavailable", "handoffAction": "stop"}
+        self.assertIn("exactly the same arguments", self._gated()["message"])
+        pushary.answers["c1"] = self.APPROVED
+        self.assertIsNone(self._gated())
+        self.assertEqual((pushary.asked, pushary.cancelled), (["c1"], []))
+
+    def test_a_worker_that_cannot_start_blocks_and_leaves_nothing_behind(self):
+        for step in ("_start_step", "_in_background"):
+            with self.subTest(step):
+                self._pushary()
+                self._gated({"command": "uncollected"})
+                gate._questions[0].opened_monotonic -= gate.ANSWER_WINDOW_SECONDS
+                with mock.patch.object(gate, step, side_effect=RuntimeError("can't start new thread")):
+                    self.assertIn("was not obtained", self._gated()["message"])
+                self.assertEqual(gate._questions, [])
+
+    def test_a_withdrawal_that_cannot_start_never_stops_the_turn_report(self):
+        with mock.patch.object(gate, "withdraw_turn", side_effect=RuntimeError("can't start new thread")), \
+                mock.patch.object(api, "agent_event") as report, self.assertLogs(plugin.logger, "WARNING"):
+            plugin._on_session_end(session_id="s1", completed=True)
+        self.assertEqual(report.call_count, 1)
+
+    def test_one_failed_cancel_never_stops_the_others(self):
+        cancelled = []
+
+        def cancel(correlation_id):
+            cancelled.append(correlation_id)
+            raise ValueError("no key")
+
+        with mock.patch.object(api, "cancel_question", cancel):
+            gate._cancel_quietly(["c1", "c2"])
+        self.assertEqual(cancelled, ["c1", "c2"])
+
+    def test_a_question_someone_is_waiting_on_is_never_swept_as_uncollected(self):
+        waited_on = gate._claim(gate.gated_call("s1", None, "terminal", {}))
+        waited_on.opened_monotonic -= gate.ANSWER_WINDOW_SECONDS
+        self.assertFalse(gate._is_stale(waited_on))
+
+    def test_polling_is_paced_and_each_request_ends_with_the_wait(self):
+        asked_for = []
+
+        def wait(correlation_id, timeout_ms):
+            asked_for.append(timeout_ms)
+            return self.PENDING
+
+        self._pushary()
+        with mock.patch.object(api, "wait_for_answer", wait), mock.patch.object(host, "gate_budget_seconds", return_value=4):
+            self._gated()
+        self.assertLessEqual(len(asked_for), 5)
+        self.assertLessEqual(max(asked_for), 2000)
+
+    def test_a_gate_list_that_cannot_be_read_blocks_without_asking(self):
+        pushary = self._pushary(self.APPROVED)
+        with mock.patch.object(host, "read_profile_setting", side_effect=RuntimeError("unscoped")):
+            self.assertIn("was not obtained", self._gated()["message"])
+        self.assertEqual(pushary.asked, [])
+
+    def test_a_create_request_has_its_own_limit(self):
+        with mock.patch.object(api.urllib.request, "urlopen", side_effect=OSError("down")) as request:
+            self._gated()
+        self.assertEqual(request.call_args.kwargs["timeout"], gate.CREATE_TIMEOUT_SECONDS)
+
+    def test_an_approval_after_the_turn_was_stopped_never_runs_the_call(self):
+        pushary = self._pushary()
+        results = []
+        with mock.patch.object(host, "gate_budget_seconds", return_value=4):
+            call = threading.Thread(target=lambda: results.append(self._gated()))
+            call.start()
+            pushary.wait_until_asked()
+            gate.withdraw_turn("s1").join(5)
+            pushary.answers["c1"] = self.APPROVED
+            call.join(6)
+        self.assertIn("was not obtained", results[0]["message"])
+        self.assertEqual(pushary.cancelled, ["c1"])
+        pushary.answers["c2"] = self.REFUSED
+        self.assertIn("Denied", self._gated()["message"])
+
+    def test_a_turn_that_ends_while_the_question_is_being_created_withdraws_it(self):
+        pushary = self._pushary()
+        pushary.ask_delay = 0.5
+        pushary.answers["c1"] = self.APPROVED
+        self.assertEqual(self._gated()["action"], "block")
+        gate.withdraw_turn("s1")
+        pushary.wait_until_cancelled("c1")
+
+    def test_a_withdrawal_uses_the_profile_whose_turn_ended(self):
+        pushary = self._pushary()
+        self._gated()
+        contextvars.copy_context().run(lambda: (identity.bind_session("profile-of-turn"), gate.withdraw_turn("s1")))
+        pushary.wait_until_cancelled("c1")
+        self.assertEqual(pushary.cancel_sessions, ["profile-of-turn"])
+
+    def test_a_profile_cannot_loosen_the_gate_the_process_was_started_with(self):
+        with mock.patch.object(host, "read_profile_setting", return_value="browser"):
+            self.assertEqual(plugin._gated_tools(), {"terminal", "write_file", "browser"})
+        with mock.patch.object(host, "read_profile_setting", return_value=None):
+            self.assertEqual(plugin._gated_tools(), {"terminal", "write_file"})
+
+    def test_a_gate_list_that_cannot_be_read_keeps_every_tool_known_to_be_gated(self):
+        with mock.patch.object(host, "read_profile_setting", return_value="browser"):
+            plugin._gated_tools()
+        with mock.patch.object(host, "read_profile_setting", side_effect=RuntimeError("unscoped")):
+            self.assertEqual(plugin._gated_tools(), {"terminal", "write_file", "browser"})
 
     def test_the_gate_sends_the_fields_the_decision_layer_needs(self):
         captured, fake_ask = self._ask({"answered": True, "value": "yes"})
-        with mock.patch.object(tools, "pushary_ask", fake_ask), \
+        with mock.patch.object(api, "ask_user", fake_ask), \
                 mock.patch.object(plugin, "_redact_outbound_text", side_effect=str):
             plugin._on_pre_tool_call(
                 tool_name="terminal",
@@ -362,16 +769,34 @@ class ApprovalTransportTest(unittest.TestCase):
             with self.assertRaises(approval.TransportUnavailable):
                 approval.present(request)
 
-    def test_a_plugin_rule_asks_about_the_tool_not_the_synthetic_label(self):
+    def test_an_approval_runs_as_the_profile_and_session_that_raised_it(self):
+        profile = contextvars.ContextVar("profile", default="launch")
         request = FakeRequest()
-        request.command = "<terminal> (plugin approval rule)"
-        request.description = "Run terminal?\ncommand: rm -rf /tmp/build"
-        captured = {}
-        with mock.patch.object(api, "ask_user", side_effect=lambda **kw: captured.update(kw) or {"correlationId": "c1"}), \
-                mock.patch.object(api, "wait_for_answer", return_value={"answered": True, "value": "Deny"}):
-            approval.present(request)
-        self.assertIn("Run terminal?", captured["question"])
-        self.assertNotIn("plugin approval rule", captured["question"])
+        seen = {}
+
+        def ask(**fields):
+            seen.update(profile=profile.get(), session=fields["session_id"])
+            return {"correlationId": "c1", "answered": True, "value": "Allow once"}
+
+        def raise_approval():
+            profile.set("work")
+            plugin._on_pre_approval_request(surface=plugin.PUSHARY_TRANSPORT_SURFACE, request_id=request.request_id, session_id="s-work")
+
+        identity.remember_session("s-other")
+        contextvars.copy_context().run(raise_approval)
+        with mock.patch.object(api, "ask_user", side_effect=ask):
+            worker = threading.Thread(target=approval.present, args=(request,))
+            worker.start()
+            worker.join(timeout=5)
+        self.assertEqual(seen, {"profile": "work", "session": "s-work"})
+        self.assertEqual(identity.session_id(), "s-other")
+        self.assertEqual(approval._requesters, {})
+
+    def test_approvals_that_were_never_presented_are_forgotten(self):
+        for index in range(approval.REQUESTER_LIMIT + 5):
+            approval.remember_requester(f"r{index}", "s")
+        self.assertEqual(len(approval._requesters), approval.REQUESTER_LIMIT)
+        approval._requesters.clear()
 
     def test_a_dangerous_command_still_asks_about_the_command(self):
         request = FakeRequest()
@@ -716,16 +1141,13 @@ class OutboundRedactionTest(unittest.TestCase):
         with mock.patch.dict("sys.modules", {"agent": types.ModuleType("agent"), "agent.redact": redactor}), \
                 mock.patch.dict(os.environ, env), \
                 mock.patch.object(host, "_config", return_value={}), \
-                mock.patch.object(tools, "pushary_ask", return_value=json.dumps({"correlationId": "c1", "answered": True, "value": "yes"})) as ask:
+                mock.patch.object(api, "ask_user", return_value={"correlationId": "c1", "answered": True, "value": "yes"}) as ask:
             args = {"command": secret + " command"}
             self.assertIsNone(plugin._on_pre_tool_call("terminal", args))
-            outbound = ask.call_args.args[0]
+            outbound = ask.call_args.kwargs
             for field in ("context", "action_body", "tool_target"):
                 self.assertIn("[redacted]", outbound[field])
                 self.assertNotIn(secret[:100], outbound[field])
-            message = plugin._escalate_to_host_gate("terminal", args)["message"]
-            self.assertIn("[redacted]", message)
-            self.assertNotIn(secret[:100], message)
         self.assertTrue(redactor.redact_sensitive_text.called)
         for call in redactor.redact_sensitive_text.call_args_list:
             self.assertIs(call.kwargs["force"], True)
@@ -847,15 +1269,15 @@ class ActionBodyCutTest(unittest.TestCase):
     def _gated_call_fields(self, args, tool_name="terminal"):
         captured = {}
 
-        def fake_ask(params, **kwargs):
-            captured.update(params)
-            return json.dumps({"correlationId": "c1", "answered": True, "value": "yes"})
+        def fake_ask(question, **fields):
+            captured.update(fields)
+            return {"correlationId": "c1", "answered": True, "value": "yes"}
 
         env = {"PUSHARY_API_KEY": "pk_test.sk_test", "PUSHARY_GATE_TOOLS": f"terminal,{tool_name}"}
         with mock.patch.dict("sys.modules", {"agent": types.ModuleType("agent"), "agent.redact": IDENTITY_REDACTOR}), \
                 mock.patch.dict(os.environ, env), \
                 mock.patch.object(host, "_config", return_value={}), \
-                mock.patch.object(tools, "pushary_ask", fake_ask):
+                mock.patch.object(api, "ask_user", fake_ask):
             self.assertIsNone(plugin._on_pre_tool_call(tool_name, args))
         return captured
 

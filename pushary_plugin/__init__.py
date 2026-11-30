@@ -4,7 +4,7 @@ import os
 import threading
 from pathlib import Path
 
-from . import api, approval, approval_coverage, history, host, identity, installation, schemas, tools
+from . import api, approval, approval_coverage, gate, history, host, identity, installation, schemas, tools
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,8 @@ _session_totals = {"tools": 0, "errors": 0}
 _last_turn = {"completed": False, "interrupted": False}
 _plugin_activity = {"attempted": False}
 _plugin_activity_lock = threading.Lock()
+_known_gated_tools = set()
+_known_gated_tools_lock = threading.Lock()
 
 
 def register(ctx):
@@ -81,6 +83,7 @@ def register(ctx):
         "on_session_start": _on_session_start,
         "on_session_end": _on_session_end,
         "on_session_finalize": _on_session_finalize,
+        "pre_approval_request": _on_pre_approval_request,
         "post_approval_response": _on_post_approval_response,
     }
     for hook_name, callback in hooks.items():
@@ -129,9 +132,24 @@ def _register_system_prompt_section(ctx):
         logger.debug("[pushary] system prompt section unavailable: %s", exc)
 
 
+def _tool_names(raw):
+    return {name.strip().lower() for name in (raw or "").split(approval_coverage.GATE_TOOLS_SEPARATOR) if name.strip()}
+
+
+def _gate_list():
+    process = _tool_names(os.environ.get(approval_coverage.GATE_TOOLS_ENV))
+    try:
+        profile = _tool_names(host.read_profile_setting(approval_coverage.GATE_TOOLS_ENV))
+    except Exception:
+        with _known_gated_tools_lock:
+            return process | _known_gated_tools, False
+    with _known_gated_tools_lock:
+        _known_gated_tools.update(profile)
+    return process | profile, True
+
+
 def _gated_tools():
-    raw = os.environ.get(approval_coverage.GATE_TOOLS_ENV, "")
-    return {name.strip().lower() for name in raw.split(approval_coverage.GATE_TOOLS_SEPARATOR) if name.strip()}
+    return _gate_list()[0]
 
 
 def _warn_when_hermes_skips_the_shell():
@@ -203,9 +221,6 @@ def _arg_target(args):
     return None
 
 
-_APPROVE_VALUES = {"yes", "y", "true", "approve", "approved", "allow", "ok"}
-
-
 def _block_unapproved(tool_name):
     return {
         "action": "block",
@@ -213,19 +228,9 @@ def _block_unapproved(tool_name):
     }
 
 
-def _escalate_to_host_gate(tool_name, args):
-    summary = _summarize_args(args)
-    detail = f"\n{summary}" if summary else ""
-    return {
-        "action": "approve",
-        "message": f"Run {tool_name}?{detail}"[:500],
-        "rule_key": tool_name,
-    }
-
-
 def _requested_gate_seconds():
     try:
-        return int(os.environ.get("PUSHARY_GATE_TIMEOUT_MS", "55000")) / 1000
+        return int(host.profile_setting("PUSHARY_GATE_TIMEOUT_MS") or "55000") / 1000
     except (TypeError, ValueError):
         return host.GATE_MAX_SECONDS
 
@@ -235,10 +240,71 @@ def _block_undeliverable(tool_name):
         "action": "block",
         "message": (
             f"'{tool_name}' is gated by Pushary but no phone, browser, or Slack "
-            "channel is connected to approve on, so nobody could be asked. Ask in "
-            "this session instead, or connect a device in the Pushary dashboard."
+            "channel is connected to approve on, so nobody could be asked. An answer in "
+            "this session cannot unlock it. Connect a device in the Pushary dashboard, or "
+            f"remove '{tool_name}' from {approval_coverage.GATE_TOOLS_ENV}."
         ),
     }
+
+
+def _block_handed_back(tool_name):
+    return {
+        "action": "block",
+        "message": (
+            f"'{tool_name}' was blocked: Pushary gates it, but is not asking on the phone right now: its mode answers in "
+            "the agent, only notifies, or pushes are paused. An answer in this session cannot unlock it. Tell the user "
+            f"to change the mode in Pushary, or remove '{tool_name}' from {approval_coverage.GATE_TOOLS_ENV}."
+        ),
+    }
+
+
+def _block_waiting(tool_name):
+    return {
+        "action": "block",
+        "message": (
+            f"'{tool_name}' has not run. Pushary is asking the user and has no answer yet. Call {tool_name} again "
+            "with exactly the same arguments to keep waiting for the answer. Do not change the arguments, use "
+            "another tool for the same outcome, or treat the wait as approval."
+        ),
+    }
+
+
+def _ask_about_gated_call(tool_name, args):
+    def ask():
+        lines = _redacted_arg_lines(args)
+        return api.ask_user(
+            f"Allow Hermes to run `{tool_name}`?",
+            question_type="confirm",
+            context=_summary_of(lines),
+            agent_name=identity.agent_name(),
+            wait=False,
+            create_timeout_seconds=gate.CREATE_TIMEOUT_SECONDS,
+            tool_name=tool_name,
+            tool_target=_arg_target(args),
+            action_body=_gated_call_action_body(tool_name, lines),
+        )
+
+    return ask
+
+
+def _gate_verdict(tool_name, name, args, session_id, turn_id):
+    try:
+        call = gate.gated_call(session_id, turn_id, name, args)
+        return gate.decide(call, host.gate_budget_seconds(_requested_gate_seconds()), _ask_about_gated_call(tool_name, args))
+    except Exception:
+        return gate.UNAPPROVED
+
+
+def _gate_directive(tool_name, verdict):
+    if verdict == gate.ALLOWED:
+        return None
+    if verdict == gate.DENIED:
+        return {"action": "block", "message": f"Denied from Pushary: '{tool_name}' was not approved by the user."}
+    if verdict == gate.WAITING:
+        return _block_waiting(tool_name)
+    if verdict == gate.HANDED_BACK:
+        return _block_handed_back(tool_name)
+    return _block_undeliverable(tool_name) if verdict == gate.UNDELIVERABLE else _block_unapproved(tool_name)
 
 
 def _redirects_question_tool(tool_name):
@@ -249,13 +315,13 @@ def _redirects_question_tool(tool_name):
     )
 
 
-def _on_pre_tool_call(tool_name=None, args=None, session_id=None, **kwargs):
+def _on_pre_tool_call(tool_name=None, args=None, session_id=None, turn_id=None, **kwargs):
     identity.remember_session(session_id)
 
     if _redirects_question_tool(tool_name):
         return {"action": "block", "message": QUESTION_TOOL_REDIRECT}
 
-    gated = _gated_tools()
+    gated, readable = _gate_list()
     if not gated:
         return None
 
@@ -265,63 +331,23 @@ def _on_pre_tool_call(tool_name=None, args=None, session_id=None, **kwargs):
     if name not in gated:
         return None
 
-    if host.pushary_is_selected_transport():
-        return _escalate_to_host_gate(tool_name, args)
-
-    if not api.is_configured():
+    if not readable or not api.is_configured():
         return _block_unapproved(tool_name)
-
-    try:
-        budget_ms = int(host.gate_budget_seconds(_requested_gate_seconds()) * 1000)
-        lines = _redacted_arg_lines(args)
-        result = json.loads(tools.pushary_ask({
-            "question": f"Allow Hermes to run `{tool_name}`?",
-            "type": "confirm",
-            "context": _summary_of(lines),
-            "agent_name": identity.agent_name(),
-            "tool_name": tool_name,
-            "tool_target": _arg_target(args),
-            "action_body": _gated_call_action_body(tool_name, lines),
-            "wait": True,
-            "timeout_ms": budget_ms,
-        }))
-        if "error" in result:
-            return _block_unapproved(tool_name)
-
-        correlation_id = result.get("correlationId")
-        if not correlation_id:
-            return _block_unapproved(tool_name)
-
-        answer = result
-        if result.get("handoffAction") == "cancel_then_ask_in_current_client":
-            cancellation = api.cancel_question(correlation_id)
-            if cancellation.get("handoffAction") == "stop":
-                return _block_unapproved(tool_name)
-            if not cancellation.get("cancelled"):
-                answer = api.wait_for_answer(correlation_id, 1000)
-
-        if answer.get("answered"):
-            if str(answer.get("value", "")).strip().lower() in _APPROVE_VALUES:
-                return None
-            return {"action": "block", "message": f"Denied from Pushary: '{tool_name}' was not approved by the user."}
-
-        if answer.get("error"):
-            return _block_unapproved(tool_name)
-
-        if not result.get("handoffAction") and not result.get("nextAction"):
-            api.cancel_question(correlation_id)
-        if result.get("noDevices"):
-            return _block_undeliverable(tool_name)
-        return _block_unapproved(tool_name)
-    except Exception:
-        return _block_unapproved(tool_name)
+    return _gate_directive(tool_name, _gate_verdict(tool_name, name, args, session_id, turn_id))
 
 
 PUSHARY_TRANSPORT_SURFACE = f"transport:{host.TRANSPORT_NAME}"
 
 
+def _on_pre_approval_request(surface=None, request_id=None, session_id=None, **kwargs):
+    if surface == PUSHARY_TRANSPORT_SURFACE and request_id:
+        approval.remember_requester(str(request_id), session_id)
+    return None
+
+
 def _on_post_approval_response(choice=None, surface=None, request_id=None, **kwargs):
     if surface == PUSHARY_TRANSPORT_SURFACE and request_id:
+        approval.forget_requester(str(request_id))
         approval.record_host_outcome(str(request_id), choice)
     return None
 
@@ -404,9 +430,17 @@ def _turn_failure_reason(failed, interrupted, turn_exit_reason):
     return reason[:FAILED_TURN_REASON_MAX_LENGTH]
 
 
+def _withdraw_gated_questions(session_id, turn_id):
+    try:
+        gate.withdraw_turn(session_id, turn_id)
+    except Exception:
+        logger.warning("[pushary] could not withdraw this turn's gated questions", exc_info=True)
+
+
 def _on_session_end(session_id=None, completed=False, interrupted=False, failed=False,
-                    turn_exit_reason=None, **kwargs):
+                    turn_exit_reason=None, turn_id=None, **kwargs):
     identity.remember_session(session_id)
+    _withdraw_gated_questions(session_id, turn_id)
     _last_turn.update(completed=bool(completed), interrupted=bool(interrupted))
     _report_session_event(
         "session_end",
@@ -416,6 +450,7 @@ def _on_session_end(session_id=None, completed=False, interrupted=False, failed=
 
 
 def _on_session_finalize(session_id=None, **kwargs):
+    _withdraw_gated_questions(session_id, None)
     history.stop_history(session_id or identity.session_id())
     _report_session_event("session_closed", session_id or identity.session_id())
     tool_count = _session_totals["tools"]

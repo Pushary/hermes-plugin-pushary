@@ -245,7 +245,14 @@ def agent_event(event, session_id, can_drain=False, error=None):
         return {"error": str(exc)}
 
 
-def _mcp_call(tool_name, params):
+def _request_timeout_seconds(tool_name, params):
+    if tool_name == "cancel_question":
+        return 4
+    blocking = tool_name in ("wait_for_answer", "propose_scope") or (tool_name == "ask_user" and params.get("wait", True))
+    return min(max(params.get("timeoutMs", 30000), 1000), 55000) / 1000 + 2 if blocking else 10
+
+
+def _mcp_call(tool_name, params, timeout_seconds=None):
     api_key = _get_api_key()
     url = f"{BASE_URL}/api/mcp/mcp"
     payload = json.dumps({
@@ -266,8 +273,7 @@ def _mcp_call(tool_name, params):
         method="POST",
     )
 
-    blocking = tool_name in ("wait_for_answer", "propose_scope") or (tool_name == "ask_user" and params.get("wait", True))
-    timeout = min(max(params.get("timeoutMs", 30000), 1000), 55000) / 1000 + 2 if blocking else 4 if tool_name == "cancel_question" else 10
+    timeout = timeout_seconds or _request_timeout_seconds(tool_name, params)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
@@ -367,7 +373,7 @@ def schedule_reminder(body=None, title=None, in_minutes=None, at=None,
 
 
 def ask_user(question, question_type="confirm", options=None, placeholder=None,
-             context=None, agent_name=None, wait=True, timeout_ms=None, **decision):
+             context=None, agent_name=None, wait=True, timeout_ms=None, create_timeout_seconds=None, **decision):
     params = {"question": question, "type": question_type, "wait": wait}
     if options:
         params["options"] = options
@@ -379,7 +385,8 @@ def ask_user(question, question_type="confirm", options=None, placeholder=None,
         params["agentName"] = agent_name
     if timeout_ms is not None:
         params["timeoutMs"] = min(max(int(timeout_ms), 1000), 55000)
-    return _mcp_call("ask_user", _with_decision_fields(params, decision))
+    request_limit = {} if create_timeout_seconds is None else {"timeout_seconds": create_timeout_seconds}
+    return _mcp_call("ask_user", _with_decision_fields(params, decision), **request_limit)
 
 
 def propose_scope(done_when, session_id, allowed_paths=None, off_limits_paths=None,

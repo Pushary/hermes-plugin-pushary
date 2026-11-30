@@ -1,8 +1,10 @@
+import contextvars
 import logging
 import os
 import sys
+import threading
 import time
-from typing import Literal, Optional, Tuple
+from typing import Dict, Literal, Optional, Tuple
 
 from . import api, approval_ledger, cancellation, desktop_answers, desktop_contract, identity, installation
 from .approval_coverage import HERMES_SHELL_TOOL
@@ -18,6 +20,10 @@ POLL_CEILING_SECONDS = 50.0
 WITHDRAW_RESERVE_SECONDS = 10.0
 HOST_RETURN_MARGIN_SECONDS = 1.0
 LATE_ANSWER_POLL_MS = 1000
+
+REQUESTER_LIMIT = 64
+_requesters: Dict[str, contextvars.Context] = {}
+_requesters_lock = threading.Lock()
 
 TUI_GATEWAY_MODULE = "tui_gateway.server"
 
@@ -46,8 +52,6 @@ class TransportUnavailable(Exception):
 
 
 QUESTION_COMMAND_MAX = 160
-
-PLUGIN_RULE_MARKER = "(plugin approval rule)"
 
 
 def _offered(allowed):
@@ -100,18 +104,7 @@ def _choice_from_answer(value, offered, uses_select):
 
 
 def _subject(request):
-    """What to put in the question.
-
-    A dangerous-command approval carries the real command. A plugin rule
-    escalated from pre_tool_call carries a synthetic display label instead, and
-    the plugin's own message is the part worth reading, so use that.
-    """
-    command = str(request.command or "")
-    if PLUGIN_RULE_MARKER in command:
-        lines = str(request.description or "").strip().splitlines()
-        if lines and lines[0].strip():
-            return _command_summary(lines[0])
-    return _command_summary(command)
+    return _command_summary(str(request.command or ""))
 
 
 def _open_question(request, offered, uses_select):
@@ -314,7 +307,27 @@ def _final_say(correlation_id: str, offered, host_deadline: float, claim_may_sti
         return None
 
 
+def remember_requester(request_id: str, session_id: Optional[str]) -> None:
+    requester = contextvars.copy_context()
+    requester.run(identity.bind_session, session_id)
+    with _requesters_lock:
+        _requesters[request_id] = requester
+        while len(_requesters) > REQUESTER_LIMIT:
+            del _requesters[next(iter(_requesters))]
+
+
+def forget_requester(request_id: str) -> None:
+    with _requesters_lock:
+        _requesters.pop(request_id, None)
+
+
 def present(request):
+    with _requesters_lock:
+        requester = _requesters.pop(str(getattr(request, "request_id", "")), None)
+    return requester.run(_present, request) if requester is not None else _present(request)
+
+
+def _present(request):
     offered = _offered(request.allowed_choices)
     if not offered:
         return request.respond("deny")

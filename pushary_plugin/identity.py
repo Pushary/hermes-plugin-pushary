@@ -1,3 +1,4 @@
+import contextvars
 import hashlib
 import os
 import re
@@ -10,6 +11,7 @@ SHARED_MACHINE_ID_FILE = Path.home() / ".pushary" / "machine-id"
 SHARED_MACHINE_ID_PATTERN = re.compile(r"^[A-Za-z0-9-]{1,128}$")
 
 _session_id = None
+_bound_session = contextvars.ContextVar("pushary_bound_session", default=None)
 
 
 def agent_name():
@@ -54,5 +56,15 @@ def forget_session():
     _session_id = None
 
 
+def bind_session(value):
+    if value:
+        _bound_session.set(str(value)[:MAX_ID_LENGTH])
+
+
+def bind_only_session(value):
+    _bound_session.set(str(value or "")[:MAX_ID_LENGTH])
+
+
 def session_id():
-    return _session_id
+    bound = _bound_session.get()
+    return _session_id if bound is None else bound or None
