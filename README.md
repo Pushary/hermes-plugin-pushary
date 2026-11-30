@@ -81,7 +81,7 @@ from its own virtualenv. There, you can install the package with that
 virtualenv's Python and add `pushary` to `plugins.enabled`:
 
 ```bash
-~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.12
+~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.13
 ```
 
 ## Setup
@@ -393,11 +393,14 @@ Personal tools reach the operator on their configured phone, Mac or browser. Par
 
 ## Encrypted conversation history
 
-Version 0.9.0 exports the session's visible conversation through Hermes's read-only
-`SessionDB` API, including visible user and assistant text from compacted ancestors. Rewound messages
+The plugin exports the session's visible conversation through Hermes's public storage
+interface on Hermes 0.23.3 and later, and through `SessionDB` before that, including visible user and assistant text from compacted ancestors. Rewound messages
 are removed from the phone timeline. Separate reasoning and hidden/model-only
-messages are excluded. The source contract is checked against Hermes v0.22.4;
-older incompatible schemas report an unavailable source instead of guessing.
+messages are excluded. The source contract is checked against Hermes v0.23.2 to v0.23.5;
+incompatible schemas report an unavailable source instead of guessing. A conversation
+over 25,000 messages or 64 MB is refused. On Hermes 0.23.3 and later, a conversation split
+by compression, or one whose display index is incomplete, is loaded before its bytes are checked,
+because Hermes has no size limit to pass. A refused conversation is checked again about once a minute.
 
 History requires a paired phone, history enabled, and an installed Pushary Mac
 helper or `pushary-transcript-register` CLI with export authorization support.

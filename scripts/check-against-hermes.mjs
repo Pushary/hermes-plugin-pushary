@@ -11,7 +11,7 @@ const HERMES_AGENT_DIRECTORY = process.env.HERMES_AGENT_DIR || join(homedir(), '
 const DESKTOP_DIRECTORY = join(HERMES_AGENT_DIRECTORY, 'apps', 'desktop')
 const SDK_ENTRY = join(DESKTOP_DIRECTORY, 'src', 'sdk', 'index.ts')
 const HERMES_PYTHON = join(HERMES_AGENT_DIRECTORY, 'venv', 'bin', 'python3')
-export const TESTS_THAT_NEED_HERMES = ['test_hermes_contract.py', 'test_desktop_backend.py']
+export const TESTS_THAT_NEED_HERMES = ['test_hermes_contract.py', 'test_desktop_backend.py', 'test_history.py']
 
 export const compilerOptionsForInstalledHermes = (desktopDirectory) => {
   const configFile = join(desktopDirectory, 'tsconfig.json')

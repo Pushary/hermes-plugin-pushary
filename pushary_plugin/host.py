@@ -12,6 +12,7 @@ GATE_MAX_SECONDS = 55.0
 # The last Hermes that runs a pre_tool_call callback to completion. Anything
 # after this abandons one that outlives plugins.hook_callback_timeout.
 UNBOUNDED_THROUGH_VERSION = (0, 20, 5)
+UNSTAMPED_VERSION = (0, 0, 0)
 
 
 def _config():
@@ -106,7 +107,7 @@ def bounds_pre_tool_call():
     if hasattr(plugins, "_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS"):
         return True
     version = _hermes_version()
-    if version is None:
+    if version is None or version == UNSTAMPED_VERSION:
         return True
     return version > UNBOUNDED_THROUGH_VERSION
 

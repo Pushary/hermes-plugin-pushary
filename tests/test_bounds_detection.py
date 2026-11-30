@@ -57,6 +57,11 @@ class BoundsDetectionTest(unittest.TestCase):
             with self._version(host.UNBOUNDED_THROUGH_VERSION):
                 self.assertFalse(host.bounds_pre_tool_call())
 
+    def test_a_checkout_without_an_install_stamp_falls_to_bounded(self):
+        with self._hermes():
+            with self._version(host.UNSTAMPED_VERSION):
+                self.assertTrue(host.bounds_pre_tool_call())
+
     def test_a_version_we_cannot_read_falls_to_bounded(self):
         with self._hermes():
             with self._version(None):

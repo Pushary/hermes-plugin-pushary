@@ -36,7 +36,14 @@ helpers_have_room_to_start = mock.patch.object(history.subprocess, "run", _run_w
 try:
     from hermes_state import SessionDB
 except ImportError:
+    if os.environ.get("PUSHARY_REQUIRE_HERMES"):
+        raise
     SessionDB = None
+
+
+def _set_visibility(database_path, message_id, *, active, compacted):
+    with contextlib.closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute("UPDATE messages SET active=?, compacted=? WHERE id=?", (active, compacted, message_id))
 
 
 class _Clock:
@@ -826,10 +833,10 @@ class HistoryTests(unittest.TestCase):
                 database.create_session("fixture", "cli")
                 first = database.append_message("fixture", "user", "First", timestamp=100)
                 second = database.append_message("fixture", "user", "Second", timestamp=101)
-                database._conn.execute("UPDATE messages SET active=0, compacted=1 WHERE id=?", (first,))
+                _set_visibility(path, first, active=0, compacted=1)
                 before = history.read_display_history(path, "fixture")
                 self.assertEqual([message["id"] for message in before], [f"hermes:{first}", f"hermes:{second}"])
-                database.rewind_to_message("fixture", second)
+                _set_visibility(path, second, active=0, compacted=0)
                 after = history.read_display_history(path, "fixture")
                 self.assertEqual([message["id"] for message in after], [f"hermes:{first}"])
                 with mock.patch.object(history, "MAX_DATABASE_BYTES", 1):
@@ -864,6 +871,236 @@ class HistoryTests(unittest.TestCase):
                     history.read_display_history(path, "child")
             finally:
                 database.close()
+
+    @contextlib.contextmanager
+    def _hermes_database(self):
+        with contextlib.ExitStack() as setup, tempfile.TemporaryDirectory() as directory:
+            setup.enter_context(mock.patch("hermes_cli.venv_sync.prepare_launch", return_value=None))
+            setup.enter_context(mock.patch("hermes_cli._early_recovery.recover_if_needed", return_value=False))
+            setup.enter_context(mock.patch("pm.environments.activate_dependencies", return_value=None))
+            path = Path(directory) / "state.db"
+            database = SessionDB(db_path=path)
+            try:
+                yield path, database
+            finally:
+                database.close()
+
+    @unittest.skipIf(SessionDB is None, "requires the upstream Hermes runtime")
+    def test_a_compressed_conversation_is_read_across_its_segments(self):
+        with self._hermes_database() as (path, database):
+            database.create_session("root", "cli")
+            database.append_message("root", "user", "before", timestamp=100)
+            database.append_message("root", "assistant", "answer", timestamp=101)
+            database.end_session("root", "compression")
+            database.create_session("tip", "cli", parent_session_id="root")
+            database.append_message("tip", "user", "after", timestamp=102)
+            turns = history.read_display_history(path, "tip")
+        self.assertEqual([turn["content"][0]["text"] for turn in turns], ["before", "answer", "after"])
+
+    @unittest.skipIf(SessionDB is None, "requires the upstream Hermes runtime")
+    def test_too_many_rows_are_refused_as_a_permanent_failure(self):
+        with self._hermes_database() as (path, database):
+            database.create_session("root", "cli")
+            for index in range(3):
+                database.append_message("root", "user", f"turn {index}", timestamp=100 + index)
+            with mock.patch.object(history, "MAX_DATABASE_ROWS", 2), self.assertRaises(Exception) as refused:
+                history.read_display_history(path, "root")
+        self.assertTrue(history._is_permanent_source_failure(refused.exception))
+        self.assertIsInstance(refused.exception, history.HistoryTooLarge)
+
+    @unittest.skipIf(SessionDB is None or not history._has_storage_interface(), "requires the Hermes storage interface")
+    def test_pages_hold_every_turn_once_and_stop_at_the_byte_cap_before_the_rest_is_read(self):
+        with self._hermes_database() as (path, database):
+            database.create_session("root", "cli")
+            for index in range(7):
+                database.append_message("root", "user", f"turn {index} " + "x" * 500, timestamp=100 + index)
+            with mock.patch.object(history, "PAGE_ROWS", 2):
+                turns = history.read_display_history(path, "root")
+                self.assertEqual([turn["content"][0]["text"][:6] for turn in turns], [f"turn {index}" for index in range(7)])
+                from persistence.sqlite.conversation.messages import SQLiteMessageRepository
+                with mock.patch.object(history, "MAX_DATABASE_BYTES", 1), \
+                     mock.patch.object(SQLiteMessageRepository, "read_transcript", autospec=True,
+                                       side_effect=SQLiteMessageRepository.read_transcript) as read, \
+                     self.assertRaises(ValueError):
+                    history.read_display_history(path, "root")
+                self.assertEqual(read.call_count, 1)
+
+    @unittest.skipIf(SessionDB is None or not history._has_storage_interface(), "requires the Hermes storage interface")
+    def test_a_read_past_its_deadline_is_retried_later_and_never_exported_in_part(self):
+        with self._hermes_database() as (path, database):
+            database.create_session("root", "cli")
+            for index in range(5):
+                database.append_message("root", "user", f"turn {index}", timestamp=100 + index)
+            with mock.patch.object(history, "PAGE_ROWS", 2), mock.patch.object(history, "READ_DEADLINE_SECONDS", -1), \
+                 self.assertRaises(TimeoutError) as late:
+                history.read_display_history(path, "root")
+        self.assertFalse(history._is_permanent_source_failure(late.exception))
+
+    @unittest.skipIf(SessionDB is None or not history._has_storage_interface(), "requires the Hermes storage interface")
+    def test_a_write_landing_during_the_read_makes_it_read_again(self):
+        with self._hermes_database() as (path, database):
+            database.create_session("root", "cli")
+            database.append_message("root", "user", "first", timestamp=100)
+            reads = []
+
+            def read_then_lose_the_race(store, session_id, deadline):
+                rows = original(store, session_id, deadline)
+                reads.append(len(rows))
+                if len(reads) == 1:
+                    database.append_message("root", "user", "second", timestamp=101)
+                return rows
+
+            original = history._display_rows
+            with mock.patch.object(history, "_display_rows", read_then_lose_the_race):
+                turns = history.read_display_history(path, "root")
+        self.assertEqual(reads, [1, 2])
+        self.assertEqual([turn["content"][0]["text"] for turn in turns], ["first", "second"])
+
+    @unittest.skipIf(SessionDB is None or not history._has_storage_interface(), "requires the Hermes storage interface")
+    def test_writes_to_other_conversations_never_starve_the_read(self):
+        with self._hermes_database() as (path, database):
+            database.create_session("root", "cli")
+            database.create_session("busy", "cli")
+            database.append_message("root", "user", "first", timestamp=100)
+            original = history._display_rows
+
+            def read_while_another_conversation_writes(store, session_id, deadline):
+                rows = original(store, session_id, deadline)
+                database.append_message("busy", "user", "noise", timestamp=101)
+                return rows
+
+            with mock.patch.object(history, "_display_rows", side_effect=read_while_another_conversation_writes) as read:
+                turns = history.read_display_history(path, "root")
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual([turn["content"][0]["text"] for turn in turns], ["first"])
+
+    @unittest.skipIf(SessionDB is None or not history._has_storage_interface(), "requires the Hermes storage interface")
+    def test_rows_hidden_during_the_read_are_never_exported(self):
+        for visibility in ({"active": 0, "compacted": 0}, {"active": 0, "compacted": 1}):
+            with self.subTest(visibility), self._hermes_database() as (path, database):
+                database.create_session("root", "cli")
+                first = database.append_message("root", "user", "first", timestamp=100)
+                database.append_message("root", "user", "second", timestamp=101)
+                original = history._display_rows
+                reads = []
+
+                def read_then_hide(store, session_id, deadline):
+                    rows = original(store, session_id, deadline)
+                    if not reads:
+                        _set_visibility(path, first, **visibility)
+                    reads.append(rows)
+                    return rows
+
+                with mock.patch.object(history, "_display_rows", read_then_hide):
+                    history.read_display_history(path, "root")
+                self.assertEqual(len(reads), 2)
+
+    @unittest.skipIf(SessionDB is None or not history._has_storage_interface(), "requires the Hermes storage interface")
+    def test_an_oversized_conversation_is_loaded_once_even_while_it_is_written_to(self):
+        with self._hermes_database() as (path, database):
+            database.create_session("root", "cli")
+            database.append_message("root", "user", "first", timestamp=100)
+
+            def grow_past_the_cap(store, session_id, deadline):
+                database.append_message("root", "user", "more", timestamp=200)
+                raise history.HistoryTooLarge("too large")
+
+            with mock.patch.object(history, "_display_rows", side_effect=grow_past_the_cap) as read, \
+                 self.assertRaises(history.HistoryTooLarge):
+                history.read_display_history(path, "root")
+        self.assertEqual(read.call_count, 1)
+
+    @unittest.skipIf(SessionDB is None or not history._has_storage_interface(), "requires the Hermes storage interface")
+    def test_every_change_to_what_is_displayed_changes_the_conversation_state(self):
+        from persistence_assembly import open_persistence_reader
+
+        changes = {
+            "an archived message is rewound": "UPDATE messages SET compacted=0 WHERE id={archived}",
+            "an archived message is rewritten": "UPDATE messages SET content='new' WHERE id={archived}",
+            "an archived message is deleted": "DELETE FROM messages WHERE id={archived}",
+            "an active message is rewound": "UPDATE messages SET active=0 WHERE id={active}",
+            "an active message is hidden": "UPDATE messages SET display_kind='hidden' WHERE id={active}",
+            "one message replaces another": "UPDATE messages SET active=1-active WHERE id IN ({active}, {removed})",
+        }
+        for change, statement in changes.items():
+            with self.subTest(change), self._hermes_database() as (path, database):
+                database.create_session("root", "cli")
+                archived, removed, active = (
+                    database.append_message("root", "user", f"turn {index}", timestamp=100 + index) for index in range(3))
+                _set_visibility(path, archived, active=0, compacted=1)
+                _set_visibility(path, removed, active=0, compacted=0)
+                with open_persistence_reader(path) as store:
+                    before = history._conversation_state(store, "root")
+                    self.assertEqual(history._conversation_state(store, "root"), before)
+                    with contextlib.closing(sqlite3.connect(path)) as connection, connection:
+                        connection.execute(statement.format(archived=archived, removed=removed, active=active))
+                    self.assertNotEqual(history._conversation_state(store, "root"), before)
+
+    @unittest.skipIf(SessionDB is None or not history._has_storage_interface(), "requires the Hermes storage interface")
+    def test_a_conversation_that_keeps_changing_is_retried_later_even_when_it_was_refused(self):
+        for refuse in (False, True):
+            with self.subTest(refuse=refuse), self._hermes_database() as (path, database):
+                database.create_session("root", "cli")
+                database.append_message("root", "user", "first", timestamp=100)
+
+                def keep_changing(store, session_id, deadline):
+                    database.append_message("root", "user", "more", timestamp=200)
+                    if refuse:
+                        raise ValueError("torn")
+                    return []
+
+                with mock.patch.object(history, "_display_rows", side_effect=keep_changing) as read, \
+                     self.assertRaises(TimeoutError) as late:
+                    history.read_display_history(path, "root")
+                self.assertEqual(read.call_count, history.MAX_SNAPSHOT_ATTEMPTS)
+                self.assertFalse(history._is_permanent_source_failure(late.exception))
+
+    @unittest.skipIf(SessionDB is None, "requires the upstream Hermes runtime")
+    def test_a_compressed_conversation_over_the_byte_cap_is_refused(self):
+        with self._hermes_database() as (path, database):
+            database.create_session("root", "cli")
+            database.append_message("root", "user", "before", timestamp=100)
+            database.end_session("root", "compression")
+            database.create_session("tip", "cli", parent_session_id="root")
+            database.append_message("tip", "user", "after", timestamp=102)
+            with mock.patch.object(history, "MAX_DATABASE_BYTES", 1), self.assertRaises(history.HistoryTooLarge):
+                history.read_display_history(path, "tip")
+
+    @unittest.skipIf(SessionDB is None or not history._has_storage_interface(), "requires the Hermes storage interface")
+    def test_a_message_carried_into_the_next_segment_is_exported_once(self):
+        with self._hermes_database() as (path, database):
+            database.create_session("root", "cli")
+            database.append_message("root", "user", "carried", timestamp=100)
+            database.end_session("root", "compression")
+            database.create_session("tip", "cli", parent_session_id="root")
+            database.append_message("tip", "user", "carried", timestamp=100)
+            turns = history.read_display_history(path, "tip")
+        self.assertEqual([turn["content"][0]["text"] for turn in turns], ["carried"])
+
+    def test_an_oversized_conversation_is_not_read_again_on_every_write(self):
+        clock = _Clock()
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(Path, "home", return_value=Path(directory)), \
+                mock.patch.object(history, "time", _ClockTime(clock)), \
+                mock.patch.object(history.api, "_get_api_key", return_value="fixture"), \
+                mock.patch.object(history, "_authorized_command", return_value=["helper"]), \
+                mock.patch.object(history.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(history, "write_snapshot"), \
+                mock.patch.object(history, "read_display_history", side_effect=history.HistoryTooLarge("too large")) as read:
+            database = Path(directory) / "state.db"
+            database.touch()
+            stop = mock.Mock()
+            polls = []
+
+            def write_before_the_next_poll(seconds):
+                clock.now += seconds
+                polls.append(clock.now)
+                _touch(database, clock)
+
+            stop.is_set.side_effect = lambda: len(polls) >= 4
+            stop.wait.side_effect = write_before_the_next_poll
+            _touch(database, clock)
+            history._export_loop(database, "session", "fixture", ["helper"], stop)
+        self.assertEqual(read.call_count, 2, "the first read and the final one")
 
     @unittest.skipIf(SessionDB is None, "requires the upstream Hermes display and redaction helpers")
     def test_only_visible_text_is_exported(self):

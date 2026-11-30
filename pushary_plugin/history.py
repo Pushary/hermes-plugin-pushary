@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import contextvars
+import importlib.util
 import json
 import logging
 import math
@@ -17,14 +18,21 @@ import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from . import api
+
+if TYPE_CHECKING:
+    from persistence_assembly import Persistence
 
 logger = logging.getLogger(__name__)
 MAX_DATABASE_ROWS = 25_000
 MAX_DATABASE_BYTES = 64_000_000
 MAX_SOURCE_BYTES = 64_000_000
+MAX_LINEAGE_SEGMENTS = 100
+PAGE_ROWS = 1_000
+READ_DEADLINE_SECONDS = 2
+MAX_SNAPSHOT_ATTEMPTS = 3
 POLL_SECONDS = 5
 SNAPSHOT_REFRESH_SECONDS = 60
 AUTHORIZATION_LIFETIME_SECONDS = 60
@@ -49,6 +57,10 @@ CLI_HELPER_RECORD = "hermes-history-helper.json"
 CLI_HELPER_RECORD_VERSION = 1
 CLI_HELPER_RECORD_MAX_BYTES = 8192
 CLI_HELPER_RECORD_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+class HistoryTooLarge(ValueError):
+    pass
 
 
 class _Authorization(NamedTuple):
@@ -127,23 +139,121 @@ def normalize_messages(rows: Sequence[object]) -> list[dict[str, object]]:
     return messages
 
 
-def read_display_history(database_path: Path, session_id: str) -> list[dict[str, object]]:
+def _require_primary_lineage(lineage: Sequence[str], root: dict[str, object] | None) -> None:
+    if not lineage or len(lineage) > MAX_LINEAGE_SEGMENTS:
+        raise ValueError("Unsupported Hermes compression lineage")
+    if not root or root.get("parent_session_id") or root.get("source") in ("subagent", "tool"):
+        raise ValueError("Child history is not a primary conversation")
+
+
+def _row_size(row: dict[str, object]) -> int:
+    return sum(len(str(value).encode("utf-8", "surrogatepass")) for value in row.values() if value is not None)
+
+
+def _page_rows(store: Persistence, session_id: str, deadline: float) -> list[dict[str, object]]:
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+
+    rows: list[dict[str, object]] = []
+    size = 0
+    while True:
+        page = store.messages.read_transcript(
+            session_id, TranscriptRead(view=TranscriptView.DISPLAY, limit=PAGE_ROWS, offset=len(rows)))
+        wire_rows = [row.as_wire_row() for row in page]
+        size += sum(map(_row_size, wire_rows))
+        rows.extend(wire_rows)
+        if len(rows) > MAX_DATABASE_ROWS or size > MAX_DATABASE_BYTES:
+            raise HistoryTooLarge("Hermes history exceeds the bounded reader limit")
+        if len(page) < PAGE_ROWS:
+            return rows
+        if time.monotonic() > deadline:
+            raise TimeoutError("Hermes history read passed its deadline")
+
+
+def _whole_display_rows(store: Persistence, session_id: str) -> list[dict[str, object]]:
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+
+    page = store.messages.read_transcript(session_id, TranscriptRead(view=TranscriptView.DISPLAY, include_lineage=True))
+    rows = [row.as_wire_row() for row in page]
+    if len(rows) > MAX_DATABASE_ROWS or sum(map(_row_size, rows)) > MAX_DATABASE_BYTES:
+        raise HistoryTooLarge("Hermes history exceeds the bounded reader limit")
+    return rows
+
+
+def _require_bounded_rows(store: Persistence, session_id: str) -> None:
+    from persistence.conversation.messages import ResumeTooLarge
+
+    try:
+        store.messages.assert_resume_safe(session_id, max_messages=MAX_DATABASE_ROWS)
+    except ResumeTooLarge as refusal:
+        raise HistoryTooLarge("Hermes history exceeds the bounded reader limit") from refusal
+
+
+class _ConversationState(NamedTuple):
+    revision: object
+    stored_rows: tuple[int, int, int]
+    displayed_messages: tuple[int, ...]
+    active_messages: tuple[tuple[int, ...], ...]
+
+
+def _conversation_state(store: Persistence, session_id: str) -> _ConversationState:
+    revision = store.messages.conversation_revision(session_id, include_lineage=True)
+    lineage = revision.lineage_ids
+    return _ConversationState(
+        revision,
+        store.messages.transcript_cursor_state(session_id, revision.max_active_id, lineage),
+        tuple(store.messages.display_count(segment) for segment in lineage),
+        tuple(store.messages.active_message_ids(segment) for segment in lineage),
+    )
+
+
+def _display_rows(store: Persistence, session_id: str, deadline: float) -> list[dict[str, object]]:
+    if store.sessions.get(session_id) is None:
+        raise ValueError("Hermes session is not in this profile")
+    lineage = store.lineage.resume_lineage_ids(session_id)
+    root = store.sessions.get(lineage[0]) if lineage else None
+    _require_primary_lineage(lineage, root.as_session_row() if root else None)
+    if len(lineage) == 1 and store.messages.display_index_complete(session_id):
+        return _page_rows(store, session_id, deadline)
+    return _whole_display_rows(store, session_id)
+
+
+def _read_through_storage_interface(store: Persistence, session_id: str) -> list[dict[str, object]]:
+    deadline = time.monotonic() + READ_DEADLINE_SECONDS
+    for _ in range(MAX_SNAPSHOT_ATTEMPTS):
+        refusal: ValueError | None = None
+        rows: list[dict[str, object]] = []
+        with store.messages.read_snapshot():
+            _require_bounded_rows(store, session_id)
+            before = _conversation_state(store, session_id)
+            try:
+                rows = _display_rows(store, session_id, deadline)
+            except HistoryTooLarge:
+                raise
+            except ValueError as error:
+                refusal = error
+            unchanged = _conversation_state(store, session_id) == before
+        if unchanged and refusal is not None:
+            raise refusal
+        if unchanged:
+            return rows
+        if time.monotonic() > deadline:
+            break
+    raise TimeoutError("Hermes history kept changing while it was read")
+
+
+def _read_through_session_database(database_path: Path, session_id: str) -> list[dict[str, object]]:
     from hermes_state import SessionDB
 
     database = SessionDB(db_path=database_path, read_only=True)
     try:
         connection = database._conn
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + READ_DEADLINE_SECONDS
         connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
         connection.execute("BEGIN")
         if database.get_session(session_id) is None:
             raise ValueError("Hermes session is not in this profile")
         lineage = database._resume_lineage_ids(session_id)
-        if not lineage or len(lineage) > 100:
-            raise ValueError("Unsupported Hermes compression lineage")
-        root = database.get_session(lineage[0])
-        if not root or root.get("parent_session_id") or root.get("source") in ("subagent", "tool"):
-            raise ValueError("Child history is not a primary conversation")
+        _require_primary_lineage(lineage, database.get_session(lineage[0]) if lineage else None)
         columns = [row[1] for row in connection.execute("PRAGMA table_info(messages)")]
         required = {"id", "session_id", "role", "content", "timestamp", "active", "compacted", "display_kind", "message_uid"}
         if not required.issubset(columns):
@@ -155,11 +265,23 @@ def read_display_history(database_path: Path, session_id: str) -> list[dict[str,
             f"SELECT COUNT(*), SUM({row_bytes}) FROM messages WHERE session_id IN ({placeholders})", lineage
         ).fetchone()
         if count > MAX_DATABASE_ROWS or (size or 0) > MAX_DATABASE_BYTES:
-            raise ValueError("Hermes history exceeds the bounded reader limit")
-        rows = database.get_messages(session_id, include_compacted=True, include_ancestors=True, limit=MAX_DATABASE_ROWS)
-        return normalize_messages(rows)
+            raise HistoryTooLarge("Hermes history exceeds the bounded reader limit")
+        return database.get_messages(session_id, include_compacted=True, include_ancestors=True, limit=MAX_DATABASE_ROWS)
     finally:
         database.close()
+
+
+def _has_storage_interface() -> bool:
+    return importlib.util.find_spec("persistence_assembly") is not None
+
+
+def read_display_history(database_path: Path, session_id: str) -> list[dict[str, object]]:
+    if not _has_storage_interface():
+        return normalize_messages(_read_through_session_database(database_path, session_id))
+    from persistence_assembly import open_persistence_reader
+
+    with open_persistence_reader(database_path, patience_s=READ_DEADLINE_SECONDS) as store:
+        return normalize_messages(_read_through_storage_interface(store, session_id))
 
 
 def write_snapshot(path: Path, session_id: str, messages: list[dict[str, object]], error: str | None = None, completed: bool = False) -> None:
@@ -428,6 +550,7 @@ def _export_loop(database_path: Path, session_id: str, key: str, command: list[s
     source_state = None
     written = None
     warned = False
+    too_large = False
     revoked = False
     try:
         while True:
@@ -438,13 +561,15 @@ def _export_loop(database_path: Path, session_id: str, key: str, command: list[s
             now = time.time()
             refresh_due = ending or _snapshot_refresh_due(written_at, now)
             current_state = _source_state(database_path)
-            if refresh_due or current_state != source_state:
+            if refresh_due or (current_state != source_state and not too_large):
                 source_state = current_state
                 error = None
+                too_large = False
                 try:
                     messages = read_display_history(database_path, session_id)
                 except Exception as failure:
                     messages, error = [], SOURCE_UNAVAILABLE
+                    too_large = isinstance(failure, HistoryTooLarge)
                     if not _is_permanent_source_failure(failure):
                         source_state = None
                 try:
