@@ -66,6 +66,15 @@ class PublishedSkillTests(unittest.TestCase):
             poll.assert_not_called()
 
 
+    def test_a_stopped_agent_is_told_so_and_never_polls(self):
+        with patch.object(api, "create_end_user_decision", return_value={
+            "decisionId": "never-stored", "status": "stopped", "answered": False,
+        }), patch.object(api, "get_end_user_decision") as poll:
+            result = json.loads(tools.pushary_ask_end_user({"question": "Go?", "external_id": "customer-1"}))
+        self.assertEqual((result["status"], result["answered"], result["approved"]), ("stopped", False, False))
+        poll.assert_not_called()
+
+
 class AgentNameTests(unittest.TestCase):
     def test_every_personal_call_says_it_came_from_hermes_whatever_name_the_model_picks(self):
         for requested, sent in (
