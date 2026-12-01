@@ -94,7 +94,7 @@ def reset_state():
 class _FakePushary:
     def __init__(self, reply):
         self.reply = reply
-        self.ask_delay = 0
+        self.ask_delay, self.wait_delay = 0, 0.02
         self.asked, self.cancelled, self.sessions, self.cancel_sessions, self.answers = [], [], [], [], {}
 
     def __enter__(self):
@@ -120,7 +120,7 @@ class _FakePushary:
         return answer
 
     def _wait(self, correlation_id, timeout_ms):
-        time.sleep(0.02)
+        time.sleep(self.wait_delay)
         return self._answer(correlation_id, PreToolCallTest.PENDING)
 
     def _cancel(self, correlation_id):
@@ -398,6 +398,94 @@ class PreToolCallTest(unittest.TestCase):
         pushary.answers["c1"] = self.APPROVED
         time.sleep(0.6)
         self.assertIsNone(self._gated())
+        self.assertEqual(pushary.asked, ["c1"])
+
+    STOPPED = {"answered": False, "status": "cancelled", "handoffAction": "stop"}
+
+    def _held_after_a_read_nobody_waited_for(self, answer, held):
+        pushary = self._pushary()
+        self._gated()
+        pushary.answers["c1"] = answer
+        pushary.wait_delay = 0.6
+        self.assertIn("exactly the same arguments", self._gated()["message"])
+        question = gate._questions[0]
+        pushary._eventually(lambda: question.outcome == held and question.step_finished.is_set())
+        pushary.wait_delay = 0.02
+        return pushary
+
+    def test_an_approval_held_longer_than_its_reuse_time_is_refused_once_the_session_is_stopped(self):
+        with mock.patch.object(gate, "APPROVAL_REUSE_SECONDS", 0):
+            pushary = self._held_after_a_read_nobody_waited_for(self.APPROVED, gate.ALLOWED)
+            pushary.answers["c1"] = self.STOPPED
+            result = self._gated()
+        self.assertIsNotNone(result)
+        self.assertIn("was not obtained", result["message"])
+        self.assertEqual((pushary.asked, pushary.cancelled, gate._questions), (["c1"], [], []))
+
+    def test_an_approval_held_across_a_computer_sleep_is_read_again(self):
+        pushary = self._held_after_a_read_nobody_waited_for(self.APPROVED, gate.ALLOWED)
+        pushary.answers["c1"] = self.STOPPED
+        asleep = gate.APPROVAL_REUSE_SECONDS + 1
+        real = time.time
+        with mock.patch.object(gate.time, "time", side_effect=lambda: real() + asleep):
+            result = self._gated()
+        self.assertIsNotNone(result)
+
+    def test_a_held_approval_waits_until_pushary_can_be_read_again(self):
+        with mock.patch.object(gate, "APPROVAL_REUSE_SECONDS", 0):
+            pushary = self._held_after_a_read_nobody_waited_for(self.APPROVED, gate.ALLOWED)
+            for failure in (RuntimeError("offline"), {"answered": False, "status": "unavailable", "handoffAction": "stop"}):
+                pushary.answers["c1"] = failure
+                result = self._gated()
+                self.assertIsNotNone(result)
+                self.assertIn("exactly the same arguments", result["message"])
+            pushary.answers["c1"] = self.APPROVED
+            self.assertIsNone(self._gated())
+        self.assertEqual((pushary.asked, pushary.cancelled), (["c1"], []))
+
+    def test_an_approval_from_a_read_an_earlier_call_started_is_read_again(self):
+        with mock.patch.object(gate, "APPROVAL_REUSE_SECONDS", 0):
+            pushary = self._pushary()
+            self._gated()
+            reads, reply = [], threading.Event()
+            self.addCleanup(reply.set)
+
+            def slow_first_read(correlation_id, timeout_ms):
+                reads.append(correlation_id)
+                if len(reads) == 1:
+                    reply.wait(5)
+                    return self.APPROVED
+                return self.STOPPED
+
+            with mock.patch.object(api, "wait_for_answer", slow_first_read):
+                self.assertIn("exactly the same arguments", self._gated()["message"])
+                threading.Timer(0.1, reply.set).start()
+                result = self._gated()
+        self.assertIsNotNone(result)
+        self.assertIn("was not obtained", result["message"])
+        self.assertEqual((len(reads), pushary.asked), (2, ["c1"]))
+
+    def test_an_old_approval_that_lands_as_the_wait_ends_is_left_for_the_next_call(self):
+        question = gate.Question(gate.gated_call("s1", "t1", "terminal", {"command": "deploy"}))
+        gate._questions.append(question)
+        question.claimed_at = question.read_monotonic + 1
+        question.outcome = gate.ALLOWED
+        with mock.patch.object(gate, "APPROVAL_REUSE_SECONDS", 0):
+            self.assertEqual(gate._collect(question), gate.WAITING)
+        self.assertEqual((gate._questions, question.claimed), ([question], False))
+
+    def test_an_approval_read_moments_ago_is_used_when_every_read_outlasts_the_call(self):
+        pushary = self._held_after_a_read_nobody_waited_for(self.APPROVED, gate.ALLOWED)
+        pushary.wait_delay = 0.6
+        self.assertIsNone(self._gated())
+
+    def test_a_refusal_nobody_collected_is_final(self):
+        with mock.patch.object(gate, "APPROVAL_REUSE_SECONDS", 0):
+            pushary = self._held_after_a_read_nobody_waited_for(self.REFUSED, gate.DENIED)
+            pushary.answers["c1"] = self.APPROVED
+            result = self._gated()
+        self.assertIsNotNone(result)
+        self.assertIn("Denied", result["message"])
         self.assertEqual(pushary.asked, ["c1"])
 
     def test_one_answer_allows_one_call(self):

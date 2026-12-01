@@ -16,6 +16,7 @@ REQUEST_GRACE_SECONDS = 2.0
 MIN_POLL_SECONDS = 1.0
 POLL_PAUSE_SECONDS = 1.0
 LATE_ANSWER_POLL_MS = 1000
+APPROVAL_REUSE_SECONDS = 5.0
 ENDED_TURN_LIMIT = 256
 WAIT_FOR_ANSWER = "wait_for_answer"
 
@@ -51,14 +52,32 @@ class Question:
         self.opened_wall = time.time()
         self.correlation_id = ""
         self.claimed = True
+        self.claimed_at = self.opened_monotonic
+        self.read_monotonic = self.opened_monotonic
+        self.read_wall = self.opened_wall
         self.outcome: Optional[Verdict] = None
         self.withdrawn = threading.Event()
         self.step_finished = threading.Event()
         self.step_finished.set()
 
     def has_expired(self) -> bool:
-        elapsed = max(time.monotonic() - self.opened_monotonic, time.time() - self.opened_wall)
-        return elapsed >= ANSWER_WINDOW_SECONDS
+        return _seconds_since(self.opened_monotonic, self.opened_wall) >= ANSWER_WINDOW_SECONDS
+
+    def note_read_started(self) -> None:
+        self.read_monotonic = time.monotonic()
+        self.read_wall = time.time()
+
+    def approval_must_be_read_again(self) -> bool:
+        read_by_an_earlier_call = self.read_monotonic < self.claimed_at
+        return read_by_an_earlier_call and _seconds_since(self.read_monotonic, self.read_wall) > APPROVAL_REUSE_SECONDS
+
+    def usable_outcome(self) -> Optional[Verdict]:
+        outcome = self.outcome
+        return None if outcome == ALLOWED and self.approval_must_be_read_again() else outcome
+
+
+def _seconds_since(monotonic: float, wall: float) -> float:
+    return max(time.monotonic() - monotonic, time.time() - wall)
 
 
 _questions: List[Question] = []
@@ -171,6 +190,7 @@ def _claim(call: GatedCall) -> Optional[Question]:
         for question in _questions:
             if not question.claimed and is_same_call(question.call, call):
                 question.claimed = True
+                question.claimed_at = time.monotonic()
                 return question
         opened = Question(call)
         _questions.append(opened)
@@ -178,6 +198,7 @@ def _claim(call: GatedCall) -> Optional[Question]:
 
 
 def _open(question: Question, ask: Ask) -> Optional[Verdict]:
+    question.note_read_started()
     answer = ask()
     correlation_id = str(answer.get("correlationId") or "")
     if answer.get("error") or not correlation_id:
@@ -193,6 +214,7 @@ def _open(question: Question, ask: Ask) -> Optional[Verdict]:
 
 def _poll(question: Question, deadline: float) -> Optional[Verdict]:
     while not question.withdrawn.is_set() and time.monotonic() < deadline:
+        question.note_read_started()
         wait = max(MIN_POLL_SECONDS, deadline - time.monotonic() - REQUEST_GRACE_SECONDS)
         try:
             answer = api.wait_for_answer(question.correlation_id, int(wait * 1000))
@@ -216,8 +238,9 @@ def _advance(question: Question, ask: Ask, deadline: float) -> None:
 
 
 def _start_step(question: Question, ask: Ask, deadline: float) -> None:
-    if question.outcome is not None or not question.step_finished.is_set():
+    if not question.step_finished.is_set() or question.usable_outcome() is not None:
         return
+    question.outcome = None
     question.step_finished.clear()
     context = contextvars.copy_context()
     context.run(identity.bind_only_session, question.call.session_id)
@@ -229,18 +252,19 @@ def _collect(question: Question) -> Verdict:
     with _lock:
         if question.withdrawn.is_set():
             return UNAPPROVED
-        if question.outcome is None and can_be_retried(question.call) and not question.has_expired():
+        outcome = question.usable_outcome()
+        if outcome is None and can_be_retried(question.call) and not question.has_expired():
             question.claimed = False
             return WAITING
-        if question.outcome is not None and not question.has_expired():
+        if outcome is not None and not question.has_expired():
             _questions.remove(question)
-            return question.outcome
+            return outcome
     _withdraw(lambda open_question: open_question is question)
     return UNAPPROVED
 
 
 def _may_still_be_decided(question: Question) -> bool:
-    return question.outcome is None and not question.withdrawn.is_set() and not question.has_expired()
+    return question.usable_outcome() is None and not question.withdrawn.is_set() and not question.has_expired()
 
 
 def decide(call: GatedCall, budget_seconds: float, ask: Ask) -> Verdict:
