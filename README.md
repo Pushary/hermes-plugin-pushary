@@ -1,5 +1,23 @@
 # Pushary Plugin for Hermes Agent
 
+Approve Hermes Agent's dangerous commands from your phone. Open the notification and pick a choice, and turn on calls (beta) to have Pushary ring you when you miss one.
+
+Built for Hermes Agent and Hermes Desktop. The same Pushary account also covers Claude Code, Codex, Cursor, Gemini CLI and OpenCode.
+
+<p align="center">
+  <img src="https://pushary.com/press/readme/agent-approval-light.png" alt="Claude Code stops before git push origin main and asks for approval on your phone, with Approve, Deny and Deny with note" width="720" />
+</p>
+
+[Try an approval in your browser, no account needed](https://pushary.com/try?utm_source=github&utm_medium=readme&utm_campaign=readme_aeo_dec3&utm_content=hermes-plugin-pushary) · [Hermes guide](https://pushary.com/docs/agents/guides/hermes?utm_source=github&utm_medium=readme&utm_campaign=readme_aeo_dec3&utm_content=hermes-plugin-pushary)
+
+## Questions this answers
+
+- **How do I approve Hermes commands from my phone?** Run `npx -y pushary@latest setup --agents hermes`. Hermes's dangerous-command prompt then goes to your phone with the same choices: allow once, allow for this session, always allow, or deny.
+- **Can Hermes call my phone when it needs an approval?** Yes, on any paid plan; calls are in beta. Turn on calls and confirm your number. If you haven't answered the push after a minute, Pushary calls, reads the request and sends your spoken answer back to Hermes.
+- **How do I know when a Hermes task finishes or fails?** Each turn end is reported, and the push says whether the run finished or failed.
+- **Can Hermes ask me a question while I'm away?** Yes. Hermes uses `pushary_ask` to send a yes or no, a choice or a short text question, and waits for your answer.
+- **Is it free?** The plugin is MIT. Phone delivery needs a Pushary plan, from $9.99 a month on the web. New customers start with a 3-day trial, card required.
+
 When Hermes pauses for your decision, Pushary sends the question to your phone. With calls enabled, it can ring you if you miss the push. Answer aloud and Hermes receives your decision in the session that asked.
 
 ## What you get after you sign in
