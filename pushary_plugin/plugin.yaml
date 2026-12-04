@@ -1,11 +1,11 @@
 name: pushary
-version: 1.0.16
+version: 1.0.17
 description: Push notifications and human-in-the-loop for Hermes Agent via Pushary
 author: RalphNex OU
 requires_env:
   - name: PUSHARY_API_KEY
     description: Your Pushary API key
-    url: https://pushary.com/sign-up?from=hermes
+    url: https://pushary.com/sign-up?from=hermes&utm_source=hermes-plugin&utm_medium=plugin&utm_campaign=always-on-first-answer&utm_content=catalog-key
     secret: true
 config_schema:
   api_key:

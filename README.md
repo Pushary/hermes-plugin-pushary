@@ -8,7 +8,7 @@ Built for Hermes Agent and Hermes Desktop. The same Pushary account also covers 
   <img src="https://pushary.com/press/readme/agent-approval-light.png" alt="Claude Code stops before git push origin main and asks for approval on your phone, with Approve, Deny and Deny with note" width="720" />
 </p>
 
-[Try an approval in your browser, no account needed](https://pushary.com/try?utm_source=github&utm_medium=readme&utm_campaign=readme_aeo_dec3&utm_content=hermes-plugin-pushary) · [Hermes guide](https://pushary.com/docs/agents/guides/hermes?utm_source=github&utm_medium=readme&utm_campaign=readme_aeo_dec3&utm_content=hermes-plugin-pushary)
+[Try an approval in your browser, no account needed](https://pushary.com/try?utm_source=hermes-plugin&utm_medium=plugin&utm_campaign=always-on-first-answer&utm_content=readme-demo) · [Hermes guide](https://pushary.com/docs/agents/guides/hermes?utm_source=hermes-plugin&utm_medium=plugin&utm_campaign=always-on-first-answer&utm_content=readme-setup)
 
 ## Questions this answers
 
@@ -36,6 +36,14 @@ Once you’ve paired your phone and restarted Hermes, paste this into a new sess
 > Use pushary_ask to ask me “Did this reach your phone?” Wait for my answer and tell me what I picked.
 
 Tap **No** on your phone. Seeing that answer back in the same Hermes session checks the return path, too. This question runs no command.
+
+### Hear a missed question by phone
+
+With a confirmed phone number, calls enabled, available call minutes and an open calling-hours window, paste this into a paired Hermes session:
+
+> Use `pushary_ask` to ask “Should I keep this draft?” as a yes/no question. Wait for my answer, then repeat it. Take no other action.
+
+Leave the push unanswered and keep the session running. When Pushary calls, say **no**. Hermes should report your answer in that same session. [Call settings and eligibility](https://pushary.com/docs/agents/phone-calls) determine when it rings.
 
 ## Plans
 
@@ -99,7 +107,7 @@ from its own virtualenv. There, you can install the package with that
 virtualenv's Python and add `pushary` to `plugins.enabled`:
 
 ```bash
-~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.16
+~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.17
 ```
 
 ## Setup
