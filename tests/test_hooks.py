@@ -643,14 +643,17 @@ class PreToolCallTest(unittest.TestCase):
             self.assertIsNone(gate.withdraw_turn("s1"))
         self.assertEqual(pushary.cancelled, [])
 
-    def test_a_turn_whose_session_id_changed_still_collects_and_withdraws(self):
+    def test_two_sessions_with_the_same_turn_keep_separate_answers_and_withdrawals(self):
         pushary = self._pushary()
         self._gated(session="parent", turn="t1")
-        self._gated(session="child", turn="t1")
-        self.assertEqual(pushary.asked, ["c1"])
+        pushary.answers["c1"] = self.APPROVED
+        self.assertIsNotNone(self._gated(session="child", turn="t1"))
+        self.assertEqual(pushary.asked, ["c1", "c2"])
         with mock.patch.object(api, "is_configured", return_value=False):
             plugin._on_session_end(session_id="child", turn_id="t1")
-        pushary.wait_until_cancelled("c1")
+        pushary.wait_until_cancelled("c2")
+        self.assertIsNone(self._gated(session="parent", turn="t1"))
+        self.assertNotIn("c1", pushary.cancelled)
 
     def test_a_call_that_starts_after_its_turn_ended_is_blocked_without_asking(self):
         pushary = self._pushary(self.APPROVED)
@@ -661,6 +664,12 @@ class PreToolCallTest(unittest.TestCase):
         self.assertIsNone(self._gated(turn="t2"))
         with mock.patch.object(installation, "hermes_home", return_value=Path("/another/profile")):
             self.assertIsNone(self._gated(turn="t1"))
+
+    def test_an_end_event_with_only_a_turn_still_closes_that_turn(self):
+        pushary = self._pushary(self.APPROVED)
+        gate.withdraw_turn("", "finished")
+        self.assertIn("was not obtained", self._gated(session="late", turn="finished")["message"])
+        self.assertEqual(pushary.asked, [])
 
     def test_the_end_of_a_turn_leaves_another_turn_of_the_session_waiting(self):
         pushary = self._pushary()

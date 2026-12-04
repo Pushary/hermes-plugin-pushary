@@ -42,6 +42,7 @@ class GatedCall(NamedTuple):
 
 class Turn(NamedTuple):
     home: str
+    session_id: str
     turn_id: str
 
 
@@ -94,13 +95,15 @@ def gated_call(session_id: Optional[str], turn_id: Optional[str], tool_name: str
 def is_same_call(asked: GatedCall, retried: GatedCall) -> bool:
     if (asked.home, asked.tool_name, asked.arguments) != (retried.home, retried.tool_name, retried.arguments):
         return False
+    if asked.session_id != retried.session_id:
+        return False
     if asked.turn_id or retried.turn_id:
         return asked.turn_id == retried.turn_id
-    return bool(asked.session_id) and asked.session_id == retried.session_id
+    return bool(asked.session_id)
 
 
 def belongs_to_turn(call: GatedCall, home: str, session_id: str, turn_id: str) -> bool:
-    if call.home != home:
+    if call.home != home or (session_id and call.session_id != session_id):
         return False
     if turn_id and call.turn_id:
         return call.turn_id == turn_id
@@ -185,7 +188,8 @@ def _is_stale(question: Question) -> bool:
 
 def _claim(call: GatedCall) -> Optional[Question]:
     with _lock:
-        if call.turn_id and Turn(call.home, call.turn_id) in _ended_turns:
+        if call.turn_id and (Turn(call.home, call.session_id, call.turn_id) in _ended_turns
+                             or Turn(call.home, "", call.turn_id) in _ended_turns):
             return None
         for question in _questions:
             if not question.claimed and is_same_call(question.call, call):
@@ -293,4 +297,4 @@ def withdraw_turn(session_id: Optional[str], turn_id: Optional[str] = None) -> O
     def ended(question: Question) -> bool:
         return belongs_to_turn(question.call, home, str(session_id or ""), str(turn_id or ""))
 
-    return _withdraw(ended, Turn(home, str(turn_id)) if turn_id else None)
+    return _withdraw(ended, Turn(home, str(session_id or ""), str(turn_id)) if turn_id else None)
