@@ -324,6 +324,28 @@ class PreToolCallTest(unittest.TestCase):
             result = plugin._on_pre_tool_call(tool_name="terminal", args={})
         self.assertEqual(result, {"action": "block", "message": "Denied from your phone: use the staging database instead"})
 
+    def test_a_teammate_or_slack_denial_names_who_said_no(self):
+        cases = [
+            ({"denier": "a_teammate"}, gate.TEAMMATE_DENIED_REASON),
+            ({"denier": "slack"}, gate.SLACK_DENIED_REASON),
+            ({"denier": "slack", "note": "wait for the freeze"}, "Denied in Slack: wait for the freeze"),
+            ({"denier": "a_teammate", "note": "use staging"}, "Denied by a teammate: use staging"),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                _, fake_ask = self._ask({"answered": True, "value": "no", **extra})
+                with mock.patch.object(api, "ask_user", fake_ask):
+                    result = plugin._on_pre_tool_call(tool_name="terminal", args={})
+                self.assertEqual(result, {"action": "block", "message": expected})
+
+    def test_an_unknown_denier_reads_as_the_users_no(self):
+        for denier in ("a_robot", 7, None, ["slack"]):
+            with self.subTest(denier=denier):
+                _, fake_ask = self._ask({"answered": True, "value": "no", "denier": denier})
+                with mock.patch.object(api, "ask_user", fake_ask):
+                    result = plugin._on_pre_tool_call(tool_name="terminal", args={})
+                self.assertEqual(result["message"], gate.USER_DENIED_REASON)
+
     def test_a_denial_with_a_blank_note_reads_as_a_plain_no(self):
         _, fake_ask = self._ask({"answered": True, "value": "no", "note": "   "})
         with mock.patch.object(api, "ask_user", fake_ask):

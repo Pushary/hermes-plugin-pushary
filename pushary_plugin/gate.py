@@ -23,6 +23,18 @@ DENY_ANSWER = "no"
 APPROVE_ANSWER = "yes"
 PHONE_DENIAL_PREFIX = "Denied from your phone: "
 USER_DENIED_REASON = "The user denied this in Pushary. Do not retry it or work around it; ask the user what to do instead."
+TEAMMATE_DENIAL_PREFIX = "Denied by a teammate: "
+TEAMMATE_DENIED_REASON = "A teammate denied this in Pushary. Do not retry it or work around it; ask the user what to do instead."
+SLACK_DENIAL_PREFIX = "Denied in Slack: "
+SLACK_DENIED_REASON = "Someone denied this in Slack. Do not retry it or work around it; ask the user what to do instead."
+DENIER_THE_USER = "the_user"
+DENIER_A_TEAMMATE = "a_teammate"
+DENIER_SLACK = "slack"
+DENIAL_WORDING: Mapping[str, tuple[str, str]] = {
+    DENIER_THE_USER: (PHONE_DENIAL_PREFIX, USER_DENIED_REASON),
+    DENIER_A_TEAMMATE: (TEAMMATE_DENIAL_PREFIX, TEAMMATE_DENIED_REASON),
+    DENIER_SLACK: (SLACK_DENIAL_PREFIX, SLACK_DENIED_REASON),
+}
 
 Verdict = Literal["allowed", "denied", "undeliverable", "handed_back", "waiting", "unapproved"]
 ALLOWED: Verdict = "allowed"
@@ -134,19 +146,25 @@ def _could_not_be_read(answer: Answer) -> bool:
     return not answer.get("answered") and answer.get("status") == cancellation.UNAVAILABLE_STATUS
 
 
-def deny_reason_from(value: object, note: object = None) -> str:
+def _denial_wording_for(denier: object) -> tuple[str, str]:
+    users_wording = DENIAL_WORDING[DENIER_THE_USER]
+    return DENIAL_WORDING.get(denier, users_wording) if isinstance(denier, str) else users_wording
+
+
+def deny_reason_from(value: object, note: object = None, denier: object = None) -> str:
+    prefix, plain_reason = _denial_wording_for(denier)
     typed_note = note.strip() if isinstance(note, str) else ""
     if typed_note:
-        return f"{PHONE_DENIAL_PREFIX}{typed_note}"
+        return f"{prefix}{typed_note}"
     if isinstance(value, str) and value and value not in (DENY_ANSWER, APPROVE_ANSWER):
-        return f"{PHONE_DENIAL_PREFIX}{value}"
-    return USER_DENIED_REASON
+        return f"{prefix}{value}"
+    return plain_reason
 
 
 def _answered_verdict(question: Question, answer: Answer) -> Verdict:
     if api.is_affirmative(answer.get("value")):
         return ALLOWED
-    question.deny_reason = deny_reason_from(answer.get("value"), answer.get("note"))
+    question.deny_reason = deny_reason_from(answer.get("value"), answer.get("note"), answer.get("denier"))
     return DENIED
 
 
