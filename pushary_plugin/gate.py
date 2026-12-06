@@ -19,6 +19,10 @@ LATE_ANSWER_POLL_MS = 1000
 APPROVAL_REUSE_SECONDS = 5.0
 ENDED_TURN_LIMIT = 256
 WAIT_FOR_ANSWER = "wait_for_answer"
+DENY_ANSWER = "no"
+APPROVE_ANSWER = "yes"
+PHONE_DENIAL_PREFIX = "Denied from your phone: "
+USER_DENIED_REASON = "The user denied this in Pushary. Do not retry it or work around it; ask the user what to do instead."
 
 Verdict = Literal["allowed", "denied", "undeliverable", "handed_back", "waiting", "unapproved"]
 ALLOWED: Verdict = "allowed"
@@ -30,6 +34,11 @@ UNAPPROVED: Verdict = "unapproved"
 
 Answer = Mapping[str, object]
 Ask = Callable[[], Answer]
+
+
+class Decision(NamedTuple):
+    verdict: Verdict
+    deny_reason: str = ""
 
 
 class GatedCall(NamedTuple):
@@ -57,6 +66,7 @@ class Question:
         self.read_monotonic = self.opened_monotonic
         self.read_wall = self.opened_wall
         self.outcome: Optional[Verdict] = None
+        self.deny_reason = USER_DENIED_REASON
         self.withdrawn = threading.Event()
         self.step_finished = threading.Event()
         self.step_finished.set()
@@ -124,8 +134,20 @@ def _could_not_be_read(answer: Answer) -> bool:
     return not answer.get("answered") and answer.get("status") == cancellation.UNAVAILABLE_STATUS
 
 
-def _answered_verdict(answer: Answer) -> Verdict:
-    return ALLOWED if api.is_affirmative(answer.get("value")) else DENIED
+def deny_reason_from(value: object, note: object = None) -> str:
+    typed_note = note.strip() if isinstance(note, str) else ""
+    if typed_note:
+        return f"{PHONE_DENIAL_PREFIX}{typed_note}"
+    if isinstance(value, str) and value and value not in (DENY_ANSWER, APPROVE_ANSWER):
+        return f"{PHONE_DENIAL_PREFIX}{value}"
+    return USER_DENIED_REASON
+
+
+def _answered_verdict(question: Question, answer: Answer) -> Verdict:
+    if api.is_affirmative(answer.get("value")):
+        return ALLOWED
+    question.deny_reason = deny_reason_from(answer.get("value"), answer.get("note"))
+    return DENIED
 
 
 def _hand_back_verdict(answer: Answer) -> Verdict:
@@ -134,24 +156,25 @@ def _hand_back_verdict(answer: Answer) -> Verdict:
     return HANDED_BACK if answer.get("handoffAction") else UNAPPROVED
 
 
-def _withdraw_unless_answered(correlation_id: str, hand_back: Verdict) -> Verdict:
+def _withdraw_unless_answered(question: Question, hand_back: Verdict) -> Verdict:
+    correlation_id = question.correlation_id
     result = cancellation.classify_cancellation(api.cancel_question(correlation_id))
     if result in (cancellation.WITHDRAWN_BY_THIS_CALL, cancellation.CANCELLED_UNPROVEN):
         return hand_back
     if result != cancellation.NOT_PENDING:
         return UNAPPROVED
     late = api.wait_for_answer(correlation_id, LATE_ANSWER_POLL_MS)
-    return _answered_verdict(late) if late.get("answered") else UNAPPROVED
+    return _answered_verdict(question, late) if late.get("answered") else UNAPPROVED
 
 
-def _outcome_of(correlation_id: str, answer: Answer) -> Optional[Verdict]:
+def _outcome_of(question: Question, answer: Answer) -> Optional[Verdict]:
     if answer.get("answered"):
-        return _answered_verdict(answer)
+        return _answered_verdict(question, answer)
     if _may_still_be_answered(answer):
         return None
     if answer.get("handoffAction") == cancellation.STOP_HANDOFF:
         return UNAPPROVED
-    return _withdraw_unless_answered(correlation_id, _hand_back_verdict(answer))
+    return _withdraw_unless_answered(question, _hand_back_verdict(answer))
 
 
 def _cancel_quietly(correlation_ids: List[str]) -> None:
@@ -213,7 +236,7 @@ def _open(question: Question, ask: Ask) -> Optional[Verdict]:
     if withdrawn:
         _cancel_quietly([correlation_id])
         return UNAPPROVED
-    return _outcome_of(correlation_id, answer)
+    return _outcome_of(question, answer)
 
 
 def _poll(question: Question, deadline: float) -> Optional[Verdict]:
@@ -222,7 +245,7 @@ def _poll(question: Question, deadline: float) -> Optional[Verdict]:
         wait = max(MIN_POLL_SECONDS, deadline - time.monotonic() - REQUEST_GRACE_SECONDS)
         try:
             answer = api.wait_for_answer(question.correlation_id, int(wait * 1000))
-            outcome = None if _could_not_be_read(answer) else _outcome_of(question.correlation_id, answer)
+            outcome = None if _could_not_be_read(answer) else _outcome_of(question, answer)
         except Exception:
             outcome = None
         if outcome is not None:
@@ -271,18 +294,19 @@ def _may_still_be_decided(question: Question) -> bool:
     return question.usable_outcome() is None and not question.withdrawn.is_set() and not question.has_expired()
 
 
-def decide(call: GatedCall, budget_seconds: float, ask: Ask) -> Verdict:
+def decide(call: GatedCall, budget_seconds: float, ask: Ask) -> Decision:
     deadline = time.monotonic() + budget_seconds
     question = _claim(call)
     if question is None:
-        return UNAPPROVED
+        return Decision(UNAPPROVED)
     try:
         _withdraw(_is_stale)
         _await_step(question, ask, deadline)
     except Exception:
         _withdraw(lambda open_question: open_question is question)
         raise
-    return _collect(question)
+    verdict = _collect(question)
+    return Decision(verdict, question.deny_reason) if verdict == DENIED else Decision(verdict)
 
 
 def _await_step(question: Question, ask: Ask, deadline: float) -> None:

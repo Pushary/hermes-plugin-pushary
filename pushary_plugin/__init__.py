@@ -287,19 +287,20 @@ def _ask_about_gated_call(tool_name, args):
     return ask
 
 
-def _gate_verdict(tool_name, name, args, session_id, turn_id):
+def _gate_decision(tool_name, name, args, session_id, turn_id):
     try:
         call = gate.gated_call(session_id, turn_id, name, args)
         return gate.decide(call, host.gate_budget_seconds(_requested_gate_seconds()), _ask_about_gated_call(tool_name, args))
     except Exception:
-        return gate.UNAPPROVED
+        return gate.Decision(gate.UNAPPROVED)
 
 
-def _gate_directive(tool_name, verdict):
+def _gate_directive(tool_name, decision):
+    verdict = decision.verdict
     if verdict == gate.ALLOWED:
         return None
     if verdict == gate.DENIED:
-        return {"action": "block", "message": f"Denied from Pushary: '{tool_name}' was not approved by the user."}
+        return {"action": "block", "message": decision.deny_reason}
     if verdict == gate.WAITING:
         return _block_waiting(tool_name)
     if verdict == gate.HANDED_BACK:
@@ -333,7 +334,7 @@ def _on_pre_tool_call(tool_name=None, args=None, session_id=None, turn_id=None, 
 
     if not readable or not api.is_configured():
         return _block_unapproved(tool_name)
-    return _gate_directive(tool_name, _gate_verdict(tool_name, name, args, session_id, turn_id))
+    return _gate_directive(tool_name, _gate_decision(tool_name, name, args, session_id, turn_id))
 
 
 PUSHARY_TRANSPORT_SURFACE = f"transport:{host.TRANSPORT_NAME}"

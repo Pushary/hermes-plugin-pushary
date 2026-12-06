@@ -308,12 +308,33 @@ class PreToolCallTest(unittest.TestCase):
         with mock.patch.object(api, "ask_user", fake_ask):
             self.assertIsNone(plugin._on_pre_tool_call(tool_name="terminal", args={}))
 
-    def test_a_denial_blocks_and_says_who_denied_it(self):
+    def test_a_denial_blocks_and_tells_the_agent_not_to_retry(self):
         _, fake_ask = self._ask({"answered": True, "value": "no"})
         with mock.patch.object(api, "ask_user", fake_ask):
             result = plugin._on_pre_tool_call(tool_name="terminal", args={})
-        self.assertEqual(result["action"], "block")
-        self.assertIn("Denied from Pushary", result["message"])
+        self.assertEqual(result, {"action": "block", "message": gate.USER_DENIED_REASON})
+        self.assertEqual(
+            gate.USER_DENIED_REASON,
+            "The user denied this in Pushary. Do not retry it or work around it; ask the user what to do instead.",
+        )
+
+    def test_a_denial_with_a_note_passes_the_note_to_the_agent(self):
+        _, fake_ask = self._ask({"answered": True, "value": "no", "note": "  use the staging database instead  "})
+        with mock.patch.object(api, "ask_user", fake_ask):
+            result = plugin._on_pre_tool_call(tool_name="terminal", args={})
+        self.assertEqual(result, {"action": "block", "message": "Denied from your phone: use the staging database instead"})
+
+    def test_a_denial_with_a_blank_note_reads_as_a_plain_no(self):
+        _, fake_ask = self._ask({"answered": True, "value": "no", "note": "   "})
+        with mock.patch.object(api, "ask_user", fake_ask):
+            result = plugin._on_pre_tool_call(tool_name="terminal", args={})
+        self.assertEqual(result["message"], gate.USER_DENIED_REASON)
+
+    def test_a_typed_refusal_is_passed_to_the_agent(self):
+        _, fake_ask = self._ask({"answered": True, "value": "not until the tests pass"})
+        with mock.patch.object(api, "ask_user", fake_ask):
+            result = plugin._on_pre_tool_call(tool_name="terminal", args={})
+        self.assertEqual(result["message"], "Denied from your phone: not until the tests pass")
 
     def test_no_answer_blocks(self):
         _, fake_ask = self._ask({"answered": False, "timedOut": True})
@@ -485,7 +506,7 @@ class PreToolCallTest(unittest.TestCase):
             pushary.answers["c1"] = self.APPROVED
             result = self._gated()
         self.assertIsNotNone(result)
-        self.assertIn("Denied", result["message"])
+        self.assertEqual(result["message"], gate.USER_DENIED_REASON)
         self.assertEqual(pushary.asked, ["c1"])
 
     def test_one_answer_allows_one_call(self):
@@ -493,7 +514,7 @@ class PreToolCallTest(unittest.TestCase):
         self._gated()
         pushary.answers.update(c1=self.APPROVED, c2=self.REFUSED)
         self.assertIsNone(self._gated())
-        self.assertIn("Denied", self._gated()["message"])
+        self.assertEqual(self._gated()["message"], gate.USER_DENIED_REASON)
         self.assertEqual(pushary.asked, ["c1", "c2"])
 
     def test_parallel_identical_calls_never_share_an_answer(self):
@@ -522,20 +543,20 @@ class PreToolCallTest(unittest.TestCase):
                 pushary = self._pushary()
                 self._gated(**({"args": {"command": object()}} if "args" in other else {}))
                 pushary.answers.update(c1=self.APPROVED, c2=self.REFUSED)
-                self.assertIn("Denied", self._gated(**other)["message"])
+                self.assertEqual(self._gated(**other)["message"], gate.USER_DENIED_REASON)
         gate._questions.clear()
         pushary = self._pushary()
         self._gated()
         pushary.answers.update(c1=self.APPROVED, c2=self.REFUSED)
         with mock.patch.object(installation, "hermes_home", return_value=Path("/another/profile")):
-            self.assertIn("Denied", self._gated()["message"])
+            self.assertEqual(self._gated()["message"], gate.USER_DENIED_REASON)
 
     def test_a_call_without_a_session_is_never_matched_to_another_call(self):
         pushary = self._pushary()
         self.assertIn("was not obtained", self._gated(session=None)["message"])
         pushary.wait_until_cancelled("c1")
         pushary.answers.update(c1=self.APPROVED, c2=self.REFUSED)
-        self.assertIn("Denied", self._gated(session=None)["message"])
+        self.assertEqual(self._gated(session=None)["message"], gate.USER_DENIED_REASON)
 
     def test_the_question_names_the_session_that_raised_it(self):
         pushary = self._pushary(self.APPROVED)
@@ -598,7 +619,7 @@ class PreToolCallTest(unittest.TestCase):
             self.assertIn("exactly the same arguments", self._gated()["message"])
             self.assertGreater(time.monotonic() - started, 0.2)
         pushary.answers["c1"] = self.REFUSED
-        self.assertIn("Denied", self._gated()["message"])
+        self.assertEqual(self._gated()["message"], gate.USER_DENIED_REASON)
         self.assertEqual(pushary.asked, ["c1"])
 
     def test_a_question_that_could_not_be_created_blocks(self):
@@ -772,7 +793,7 @@ class PreToolCallTest(unittest.TestCase):
         self.assertIn("was not obtained", results[0]["message"])
         self.assertEqual(pushary.cancelled, ["c1"])
         pushary.answers["c2"] = self.REFUSED
-        self.assertIn("Denied", self._gated()["message"])
+        self.assertEqual(self._gated()["message"], gate.USER_DENIED_REASON)
 
     def test_a_turn_that_ends_while_the_question_is_being_created_withdraws_it(self):
         pushary = self._pushary()
