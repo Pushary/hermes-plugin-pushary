@@ -16,6 +16,7 @@ API_KEY_VARIABLE = "PUSHARY_API_KEY"
 PLUGIN_ACTIVE_EVENT = "agent_hook_active"
 PLUGIN_ACTIVE_TIMEOUT_SECONDS = 3
 SERVER_BASE = f"{BASE_URL}/api/v1/server"
+GATE_PATH = "/api/agent/gate"
 
 PENDING_DIR = Path.home() / ".pushary" / "run" / "hermes-commands"
 
@@ -243,6 +244,32 @@ def agent_event(event, session_id, can_drain=False, error=None):
         return {"error": f"HTTP {exc.code}: {exc.reason}"}
     except Exception as exc:
         return {"error": str(exc)}
+
+
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_GATE_OPENER = urllib.request.build_opener(_RefuseRedirect)
+
+
+def request_gate(body, timeout_seconds):
+    try:
+        request = urllib.request.Request(
+            f"{BASE_URL}{GATE_PATH}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_get_api_key()}",
+            },
+            method="POST",
+        )
+        with _GATE_OPENER.open(request, timeout=timeout_seconds) as response:
+            reply = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+    return reply if isinstance(reply, dict) else None
 
 
 def _request_timeout_seconds(tool_name, params):

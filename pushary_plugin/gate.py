@@ -308,6 +308,12 @@ def _collect(question: Question) -> Verdict:
     return UNAPPROVED
 
 
+def is_waiting_on(call: GatedCall) -> bool:
+    with _lock:
+        return any(not question.claimed and not question.has_expired() and is_same_call(question.call, call)
+                   for question in _questions)
+
+
 def _may_still_be_decided(question: Question) -> bool:
     return question.usable_outcome() is None and not question.withdrawn.is_set() and not question.has_expired()
 

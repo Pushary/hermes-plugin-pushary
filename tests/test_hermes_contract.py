@@ -124,6 +124,36 @@ class GatedCallContractTest(unittest.TestCase):
         gate._ended_turns.clear()
         self.addCleanup(gate._questions.clear)
         self.addCleanup(gate._ended_turns.clear)
+        rules_unavailable = mock.patch.object(api, "request_gate", return_value=None)
+        rules_unavailable.start()
+        self.addCleanup(rules_unavailable.stop)
+
+    def test_a_call_the_shared_rules_allow_runs_with_no_question(self):
+        call = {"tool_name": "terminal", "args": {"command": "cd src && ls -la"}, "session_id": "s1", "turn_id": "t1"}
+        with mock.patch.dict(os.environ, {"PUSHARY_GATE_TOOLS": "terminal", "PUSHARY_API_KEY": "pk_test.sk_test"}), \
+                mock.patch.object(api, "request_gate", return_value={"kind": "allow", "source": "allowlist"}) as rules, \
+                mock.patch.object(api, "ask_user", side_effect=AssertionError("a ruled call must not be asked")):
+            allowed = self._hermes().invoke_hook("pre_tool_call", **call, tool_call_id="c1")
+        self.assertEqual(allowed, [])
+        self.assertEqual(rules.call_args.args[0]["toolInputs"], [{"command": "cd src && ls -la"}])
+
+    def test_a_command_hermes_redaction_changes_is_never_judged_by_the_rules(self):
+        commands = (
+            "cd src && GITHUB_TOKEN=ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8" + " ls",
+            "echo '-----BEGIN RSA PRIVATE KEY-----'; rm -rf ~/x; echo '-----END RSA PRIVATE KEY-----'",
+            "echo Authorization: Bearer $(rm${IFS}-rf${IFS}~/x)",
+            "cat a --password=x;rm -rf ~/x",
+        )
+        approved = {"correlationId": "c1", "answered": True, "value": "yes"}
+        for index, command in enumerate(commands):
+            call = {"tool_name": "terminal", "args": {"command": command}, "session_id": "s1", "turn_id": f"t-redacted-{index}"}
+            with self.subTest(command), \
+                    mock.patch.dict(os.environ, {"PUSHARY_GATE_TOOLS": "terminal", "PUSHARY_API_KEY": "pk_test.sk_test"}), \
+                    mock.patch.object(api, "request_gate", return_value={"kind": "allow", "source": "allowlist"}) as rules, \
+                    mock.patch.object(api, "ask_user", return_value=approved) as ask:
+                self._hermes().invoke_hook("pre_tool_call", **call, tool_call_id=f"c-{index}")
+            rules.assert_not_called()
+            ask.assert_called_once()
 
     def _hermes(self):
         manager = hermes_plugins.PluginManager()

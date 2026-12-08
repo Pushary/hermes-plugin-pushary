@@ -1266,6 +1266,103 @@ class PostToolCallTest(unittest.TestCase):
         self.assertEqual(plugin._session_totals["tools"], 1)
 
 
+class SharedRulesConsultTest(unittest.TestCase):
+    PENDING = {"correlationId": "c1", "answered": False, "status": "pending", "nextAction": "wait_for_answer"}
+    APPROVED = {"correlationId": "c1", "answered": True, "value": "yes"}
+
+    def setUp(self):
+        reset_state()
+        redactor = types.ModuleType("agent.redact")
+        redactor.redact_sensitive_text = lambda text, **options: text
+        for patcher in (
+            mock.patch.dict("sys.modules", {"agent": types.ModuleType("agent"), "agent.redact": redactor}),
+            mock.patch.dict(os.environ, {"PUSHARY_API_KEY": "pk_test.sk_test", "PUSHARY_GATE_TOOLS": "terminal,write_file,browser"}),
+            mock.patch.object(host, "_config", return_value={}),
+            mock.patch.object(host, "gate_budget_seconds", return_value=0.3),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        plugin._known_gated_tools.clear()
+
+    def _judged(self, tool, args, turn="t1"):
+        with mock.patch.object(api, "request_gate", return_value={"kind": "allow", "source": "allowlist"}) as rules, \
+                mock.patch.object(api, "ask_user", side_effect=AssertionError("a ruled call must not be asked")):
+            directive = plugin._on_pre_tool_call(tool_name=tool, args=args, session_id="s1", turn_id=turn)
+        self.assertIsNone(directive)
+        return rules.call_args.args
+
+    def test_sends_the_shell_command_and_its_workdir_and_nothing_else(self):
+        body, timeout = self._judged("terminal", {"command": "cd src", "workdir": "/work", "background": True, "timeout": 30})
+        self.assertEqual({key: body[key] for key in ("source", "toolName", "toolInputs", "cwd", "sessionId")},
+                         {"source": "hermes", "toolName": "terminal", "toolInputs": [{"command": "cd src"}],
+                          "cwd": "/work", "sessionId": "s1"})
+        self.assertLessEqual(timeout, 0.15)
+
+    def test_sends_a_file_tool_its_path_but_never_its_content(self):
+        body, _ = self._judged("write_file", {"path": "/work/.env", "content": "API_KEY=secret"})
+        self.assertEqual(body["toolInputs"], [{"path": "/work/.env"}])
+        self.assertNotIn("cwd", body)
+
+    def test_sends_any_other_gated_tool_by_name_alone(self):
+        body, _ = self._judged("browser", {"url": "https://example.com/?token=secret"})
+        self.assertEqual(body["toolInputs"], [{}])
+
+    def test_a_field_it_cannot_redact_is_never_sent_and_the_person_is_asked(self):
+        for turn, args in (("t-number", {"command": 7}), ("t-workdir", {"command": "ls", "workdir": 7})):
+            with self.subTest(turn), mock.patch.object(api, "request_gate") as rules, \
+                    mock.patch.object(api, "ask_user", return_value=self.APPROVED) as ask:
+                self.assertIsNone(plugin._on_pre_tool_call(tool_name="terminal", args=args, session_id="s1", turn_id=turn))
+            rules.assert_not_called()
+            ask.assert_called_once()
+
+    def test_a_command_redaction_would_change_is_asked_without_asking_the_rules(self):
+        hidden_steps = {
+            "echo '-----BEGIN RSA PRIVATE KEY-----'; rm -rf ~/x; echo '-----END RSA PRIVATE KEY-----'": "echo '[REDACTED PRIVATE KEY]'",
+            "echo Authorization: Bearer $(rm${IFS}-rf${IFS}~/x)": "echo Authorization: Bearer ***",
+            "cat a --password=x;rm -rf ~/x": "cat a --password=*** -rf ~/x",
+        }
+        redactor = types.ModuleType("agent.redact")
+        redactor.redact_sensitive_text = lambda text, **options: hidden_steps.get(text, text)
+        with mock.patch.dict("sys.modules", {"agent.redact": redactor}):
+            for index, command in enumerate(hidden_steps):
+                with self.subTest(command), mock.patch.object(api, "request_gate", return_value={"kind": "allow"}) as rules, \
+                        mock.patch.object(api, "ask_user", return_value=self.APPROVED) as ask:
+                    self.assertIsNone(plugin._on_pre_tool_call(tool_name="terminal", args={"command": command},
+                                                               session_id="s1", turn_id=f"t-hidden-{index}"))
+                rules.assert_not_called()
+                ask.assert_called_once()
+
+    def test_a_patch_that_can_touch_other_files_is_asked_without_asking_the_rules(self):
+        with mock.patch.dict(os.environ, {"PUSHARY_GATE_TOOLS": "patch"}):
+            plugin._known_gated_tools.clear()
+            for index, args in enumerate((
+                {"mode": "patch", "path": "/work/src/a.ts", "patch": "*** Delete File: /work/.github/workflows/ci.yml"},
+                {"path": "/work/src/a.ts", "patch": "*** Delete File: /work/.github/workflows/ci.yml"},
+                {"mode": "patch", "path": "/work/src/a.ts"},
+            )):
+                with self.subTest(args), mock.patch.object(api, "request_gate", return_value={"kind": "allow"}) as rules, \
+                        mock.patch.object(api, "ask_user", return_value=self.APPROVED) as ask:
+                    self.assertIsNone(plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", turn_id=f"t-patch-{index}"))
+                rules.assert_not_called()
+                ask.assert_called_once()
+            body, _ = self._judged("patch", {"mode": "replace", "path": "/work/src/a.ts", "old_string": "a", "new_string": "b"})
+            self.assertEqual(body["toolInputs"], [{"path": "/work/src/a.ts", "mode": "replace"}])
+            body, _ = self._judged("patch", {"path": "/work/src/a.ts", "old_string": "a", "new_string": "b"}, "t-replace-default")
+            self.assertEqual(body["toolInputs"], [{"path": "/work/src/a.ts"}])
+
+    def test_a_retry_waiting_on_its_question_keeps_waiting_without_asking_the_rules_again(self):
+        call = {"tool_name": "terminal", "args": {"command": "ssh deploy@10.0.0.5 uptime"}, "session_id": "s1", "turn_id": "t1"}
+        with mock.patch.object(api, "request_gate", return_value={"kind": "ask"}) as rules, \
+                mock.patch.object(api, "ask_user", return_value=self.PENDING) as ask, \
+                mock.patch.object(api, "wait_for_answer", return_value=self.PENDING) as wait:
+            first = plugin._on_pre_tool_call(**call)
+            wait.return_value = {"answered": True, "value": "yes"}
+            retried = plugin._on_pre_tool_call(**call)
+        self.assertIn("exactly the same arguments", first["message"])
+        self.assertIsNone(retried)
+        self.assertEqual((rules.call_count, ask.call_count), (1, 1))
+
+
 class OutboundRedactionTest(unittest.TestCase):
     def setUp(self):
         reset_state()
@@ -1281,6 +1378,7 @@ class OutboundRedactionTest(unittest.TestCase):
         with mock.patch.dict("sys.modules", {"agent": types.ModuleType("agent"), "agent.redact": redactor}), \
                 mock.patch.dict(os.environ, env), \
                 mock.patch.object(host, "_config", return_value={}), \
+                mock.patch.object(api, "request_gate", return_value={"kind": "ask"}) as rules, \
                 mock.patch.object(api, "ask_user", return_value={"correlationId": "c1", "answered": True, "value": "yes"}) as ask:
             args = {"command": secret + " command"}
             self.assertIsNone(plugin._on_pre_tool_call("terminal", args))
@@ -1288,6 +1386,7 @@ class OutboundRedactionTest(unittest.TestCase):
             for field in ("context", "action_body", "tool_target"):
                 self.assertIn("[redacted]", outbound[field])
                 self.assertNotIn(secret[:100], outbound[field])
+            rules.assert_not_called()
         self.assertTrue(redactor.redact_sensitive_text.called)
         for call in redactor.redact_sensitive_text.call_args_list:
             self.assertIs(call.kwargs["force"], True)

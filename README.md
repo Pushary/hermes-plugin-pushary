@@ -107,7 +107,7 @@ from its own virtualenv. There, you can install the package with that
 virtualenv's Python and add `pushary` to `plugins.enabled`:
 
 ```bash
-~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.19
+~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.20
 ```
 
 ## Setup
@@ -271,8 +271,23 @@ start from that shell.
 On a gateway that serves several profiles, a profile's list adds
 to the list the gateway was started with; it never removes a tool from it.
 
+Before it asks you, the plugin checks the call against your Pushary rules, the
+same rules Claude Code and Codex follow: the stop switch, your allow and deny
+rules, agreed scopes, and the read-only list. A `terminal` command such as
+`cd src && ls` or `git status` runs without a question, a rule that denies
+blocks with its reason, and anything else is asked as before. The check sends
+`terminal`'s command and `workdir`, and the `path` of `write_file`, `patch` and
+`read_file`. Other gated tools are sent by name alone. A call is checked only
+when Hermes' own secret redaction leaves every sent field unchanged: the rules
+must judge exactly what will run, so a call that carries a secret, or any call
+when Hermes' redaction is unavailable, is asked without the check. A `patch` in
+V4A mode can change other files than its `path`, so it is always asked. The check waits at most 5 seconds. If it fails, times out or gives an
+answer the plugin cannot read, you are asked; it never approves a call on its own.
+
 | Outcome | Result |
 |---------|--------|
+| Your rules allow it, or it is read-only | Tool runs, no question |
+| Your rules deny it, or everything is stopped | Tool is blocked with the rule's reason, no question |
 | You approve | Tool runs |
 | You deny | Tool is blocked, the agent is told why |
 | No answer yet | The call is blocked and the question stays open for up to 10 minutes. The agent is told to make the same call again, which collects the answer |
@@ -373,7 +388,7 @@ set `HERMES_AGENT_DIR` to point at a checkout. After a deliberate change to the
 contract, regenerate its fixtures with
 `PUSHARY_UPDATE_CONTRACT_FIXTURES=1 PYTHONPATH=. python3 -m unittest discover -s tests -p test_desktop_contract.py`.
 The typed modules are checked with
-`uvx mypy@1.13.0 --strict --follow-imports=silent pushary_plugin/approval_coverage.py pushary_plugin/approval_ledger.py pushary_plugin/cancellation.py pushary_plugin/desktop_answers.py pushary_plugin/desktop_contract.py`.
+`uvx mypy@1.13.0 --strict --follow-imports=silent pushary_plugin/approval_coverage.py pushary_plugin/approval_ledger.py pushary_plugin/cancellation.py pushary_plugin/desktop_answers.py pushary_plugin/desktop_contract.py pushary_plugin/shared_rules.py`.
 
 `tests/test_hermes_contract.py` checks this plugin's assumptions against the
 Hermes it is running inside: that every hook it registers is one Hermes fires,

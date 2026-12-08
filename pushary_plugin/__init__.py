@@ -2,14 +2,26 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 
-from . import api, approval, approval_coverage, gate, history, host, identity, installation, schemas, tools
+from . import api, approval, approval_coverage, gate, history, host, identity, installation, schemas, shared_rules, tools
 
 logger = logging.getLogger(__name__)
 
 FAILED_TURN_WITHOUT_REASON = "no reason given"
 REDACTION_UNAVAILABLE = "[redaction unavailable]"
+SHELL_WORKDIR_ARG = "workdir"
+HERMES_PATCH_TOOL = "patch"
+PATCH_MODE_ARG = "mode"
+PATCH_BODY_ARG = "patch"
+PATCH_REPLACE_MODE = "replace"
+RULED_ARGS = {
+    approval_coverage.HERMES_SHELL_TOOL: ("command",),
+    "write_file": ("path",),
+    HERMES_PATCH_TOOL: ("path", PATCH_MODE_ARG),
+    "read_file": ("path",),
+}
 FAILED_TURN_REASON_MAX_LENGTH = 200
 SYSTEM_PROMPT_SECTION_ID = "pushary.reach-the-human"
 HERMES_QUESTION_TOOL = "clarify"
@@ -178,6 +190,64 @@ def _redact_outbound_text(text: str) -> str:
         return REDACTION_UNAVAILABLE
 
 
+def _host_redacts():
+    try:
+        from agent.redact import redact_sensitive_text
+    except ImportError:
+        return False
+    return callable(redact_sensitive_text)
+
+
+def _unchanged_by_redaction(value):
+    if not isinstance(value, str):
+        return None
+    return value if _redact_outbound_text(value) == value else None
+
+
+def _patches_more_than_one_replacement(name, args):
+    if name != HERMES_PATCH_TOOL:
+        return False
+    return PATCH_BODY_ARG in args or args.get(PATCH_MODE_ARG, PATCH_REPLACE_MODE) != PATCH_REPLACE_MODE
+
+
+def _ruled_fields(name, args):
+    fields = {field: args[field] for field in RULED_ARGS.get(name, ()) if field in args}
+    if _runs_hermes_shell(name) and args.get(SHELL_WORKDIR_ARG) is not None:
+        fields[SHELL_WORKDIR_ARG] = args[SHELL_WORKDIR_ARG]
+    return fields
+
+
+def _ruled_call(name, args, session_id):
+    if not _host_redacts():
+        return None
+    readable_args = args if isinstance(args, dict) else {}
+    if _patches_more_than_one_replacement(name, readable_args):
+        return None
+    fields = _ruled_fields(name, readable_args)
+    unredacted = {field: _unchanged_by_redaction(value) for field, value in fields.items()}
+    if any(value is None for value in unredacted.values()):
+        return None
+    cwd = unredacted.pop(SHELL_WORKDIR_ARG, None)
+    return shared_rules.RuledCall(name, unredacted, cwd, session_id or identity.session_id(), identity.machine_id())
+
+
+def _gate_budget_seconds():
+    return host.gate_budget_seconds(_requested_gate_seconds())
+
+
+def _shared_rules_ruling(name, args, session_id, turn_id):
+    try:
+        if gate.is_waiting_on(gate.gated_call(session_id, turn_id, name, args)):
+            return shared_rules.UNDECIDED
+        call = _ruled_call(name, args, session_id)
+        if call is None:
+            return shared_rules.UNDECIDED
+        timeout = min(shared_rules.CONSULT_TIMEOUT_SECONDS, _gate_budget_seconds() / 2)
+        return shared_rules.consult(call, timeout, api.request_gate)
+    except Exception:
+        return shared_rules.UNDECIDED
+
+
 def _redacted_arg_lines(args):
     if not isinstance(args, dict) or not args:
         return []
@@ -287,10 +357,11 @@ def _ask_about_gated_call(tool_name, args):
     return ask
 
 
-def _gate_decision(tool_name, name, args, session_id, turn_id):
+def _gate_decision(tool_name, name, args, session_id, turn_id, spent_seconds=0.0):
     try:
         call = gate.gated_call(session_id, turn_id, name, args)
-        return gate.decide(call, host.gate_budget_seconds(_requested_gate_seconds()), _ask_about_gated_call(tool_name, args))
+        budget = max(0.0, _gate_budget_seconds() - spent_seconds)
+        return gate.decide(call, budget, _ask_about_gated_call(tool_name, args))
     except Exception:
         return gate.Decision(gate.UNAPPROVED)
 
@@ -334,7 +405,14 @@ def _on_pre_tool_call(tool_name=None, args=None, session_id=None, turn_id=None, 
 
     if not readable or not api.is_configured():
         return _block_unapproved(tool_name)
-    return _gate_directive(tool_name, _gate_decision(tool_name, name, args, session_id, turn_id))
+    started = time.monotonic()
+    ruling = _shared_rules_ruling(name, args, session_id, turn_id)
+    if ruling.ruling == shared_rules.ALLOW:
+        return None
+    if ruling.ruling == shared_rules.REFUSE:
+        return {"action": "block", "message": ruling.reason}
+    spent = time.monotonic() - started
+    return _gate_directive(tool_name, _gate_decision(tool_name, name, args, session_id, turn_id, spent))
 
 
 PUSHARY_TRANSPORT_SURFACE = f"transport:{host.TRANSPORT_NAME}"
