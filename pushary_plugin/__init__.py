@@ -339,7 +339,7 @@ def _block_waiting(tool_name):
     }
 
 
-def _ask_about_gated_call(tool_name, args):
+def _ask_about_gated_call(tool_name, args, call_window_ends_at):
     def ask():
         lines = _redacted_arg_lines(args)
         return api.ask_user(
@@ -352,6 +352,7 @@ def _ask_about_gated_call(tool_name, args):
             tool_name=tool_name,
             tool_target=_arg_target(args),
             action_body=_gated_call_action_body(tool_name, lines),
+            call_window_ends_at=call_window_ends_at,
         )
 
     return ask
@@ -361,7 +362,8 @@ def _gate_decision(tool_name, name, args, session_id, turn_id, spent_seconds=0.0
     try:
         call = gate.gated_call(session_id, turn_id, name, args)
         budget = max(0.0, _gate_budget_seconds() - spent_seconds)
-        return gate.decide(call, budget, _ask_about_gated_call(tool_name, args))
+        call_window_ends_at = gate.live_wait_end(time.time(), budget)
+        return gate.decide(call, budget, _ask_about_gated_call(tool_name, args, call_window_ends_at))
     except Exception:
         return gate.Decision(gate.UNAPPROVED)
 

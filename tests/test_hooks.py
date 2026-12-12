@@ -6,6 +6,7 @@ import tempfile
 import time
 import types
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +14,8 @@ import pushary_plugin as plugin
 from pushary_plugin import api, approval, gate, history, host, identity, installation, tools
 
 REAL_GATE_BUDGET = host.gate_budget_seconds
+TEST_GATE_BUDGET_SECONDS = 0.3
+CLOCK_ROUNDING_SECONDS = 0.001
 SANDBOX_HERMES_HOME = tempfile.TemporaryDirectory(prefix="pushary-hermes-home-")
 
 
@@ -250,7 +253,7 @@ class PreToolCallTest(unittest.TestCase):
         self.addCleanup(os.environ.pop, "PUSHARY_API_KEY", None)
         self.addCleanup(os.environ.pop, "PUSHARY_GATE_TOOLS", None)
 
-        budget = mock.patch.object(host, "gate_budget_seconds", return_value=0.3)
+        budget = mock.patch.object(host, "gate_budget_seconds", return_value=TEST_GATE_BUDGET_SECONDS)
         budget.start()
         self.addCleanup(budget.stop)
         plugin._known_gated_tools.clear()
@@ -302,6 +305,23 @@ class PreToolCallTest(unittest.TestCase):
             plugin._on_pre_tool_call(tool_name="terminal", args={})
         self.assertFalse(captured["wait"])
         self.assertEqual(captured["create_timeout_seconds"], gate.CREATE_TIMEOUT_SECONDS)
+
+    def test_the_question_names_when_the_gate_stops_waiting_live(self):
+        captured, fake_ask = self._ask({"answered": True, "value": "yes"})
+        before = time.time()
+        with mock.patch.object(api, "ask_user", fake_ask):
+            plugin._on_pre_tool_call(tool_name="terminal", args={})
+        after = time.time()
+        call_window_ends_at = captured["call_window_ends_at"]
+        self.assertTrue(call_window_ends_at.endswith("Z"))
+        ends = datetime.fromisoformat(call_window_ends_at.replace("Z", "+00:00")).timestamp()
+        self.assertGreaterEqual(ends, before)
+        self.assertLessEqual(ends, after + TEST_GATE_BUDGET_SECONDS + CLOCK_ROUNDING_SECONDS)
+
+    def test_the_live_wait_end_is_the_budget_after_now_in_utc(self):
+        self.assertEqual(gate.live_wait_end(0.0, 30.0), "1970-01-01T00:00:30.000Z")
+        self.assertEqual(gate.live_wait_end(1_765_500_000.25, 25.5), "2025-12-12T00:40:25.750Z")
+        self.assertEqual(gate.live_wait_end(10.0, -5.0), "1970-01-01T00:00:10.000Z")
 
     def test_an_approval_lets_the_tool_run(self):
         _, fake_ask = self._ask({"answered": True, "value": "yes"})
@@ -874,6 +894,13 @@ class ApprovalTransportTest(unittest.TestCase):
             ["Allow once", "Allow for this session", "Always allow", "Deny"],
         )
 
+    def test_the_dangerous_command_approval_keeps_hermess_own_wait(self):
+        captured = {}
+        with mock.patch.object(api, "ask_user", side_effect=lambda **kw: captured.update(kw) or {"correlationId": "c1"}), \
+                mock.patch.object(api, "wait_for_answer", return_value={"answered": True, "value": "yes"}):
+            approval.present(FakeRequest())
+        self.assertNotIn("call_window_ends_at", captured)
+
     def test_falls_back_to_confirm_when_only_once_and_deny_are_allowed(self):
         request = FakeRequest(allowed=("once", "deny"))
         captured = {}
@@ -1424,6 +1451,15 @@ class DecisionFieldTest(unittest.TestCase):
     def test_a_camelcase_typo_is_rejected_rather_than_silently_dropped(self):
         with self.assertRaises(TypeError):
             api._with_decision_fields({}, {"toolName": "terminal"})
+
+    def test_ask_user_sends_the_live_wait_end_as_call_window_ends_at(self):
+        with mock.patch.object(api, "_mcp_call", return_value={}) as call:
+            api.ask_user("Allow?", wait=False, call_window_ends_at="2026-12-12T10:00:30.000Z")
+            api.ask_user("Allow?", wait=False)
+        sent, unset = (recorded.args[1] for recorded in call.call_args_list)
+        self.assertEqual(sent["callWindowEndsAt"], "2026-12-12T10:00:30.000Z")
+        self.assertNotIn("waitEndsAt", sent)
+        self.assertNotIn("callWindowEndsAt", unset)
 
     def test_a_notification_may_not_send_fields_that_tool_does_not_accept(self):
         with self.assertRaises(TypeError):

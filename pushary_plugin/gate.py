@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from collections import deque
+from datetime import datetime, timezone
 from typing import Callable, Deque, List, Literal, Mapping, NamedTuple, Optional
 
 from . import api, cancellation, identity, installation
@@ -97,6 +98,11 @@ class Question:
     def usable_outcome(self) -> Optional[Verdict]:
         outcome = self.outcome
         return None if outcome == ALLOWED and self.approval_must_be_read_again() else outcome
+
+
+def live_wait_end(now_wall: float, live_wait_seconds: float) -> str:
+    ends = datetime.fromtimestamp(now_wall + max(0.0, live_wait_seconds), timezone.utc)
+    return f"{ends.strftime('%Y-%m-%dT%H:%M:%S')}.{ends.microsecond // 1000:03d}Z"
 
 
 def _seconds_since(monotonic: float, wall: float) -> float:

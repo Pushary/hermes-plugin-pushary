@@ -400,8 +400,11 @@ def schedule_reminder(body=None, title=None, in_minutes=None, at=None,
 
 
 def ask_user(question, question_type="confirm", options=None, placeholder=None,
-             context=None, agent_name=None, wait=True, timeout_ms=None, create_timeout_seconds=None, **decision):
+             context=None, agent_name=None, wait=True, timeout_ms=None, create_timeout_seconds=None,
+             call_window_ends_at=None, **decision):
     params = {"question": question, "type": question_type, "wait": wait}
+    if call_window_ends_at:
+        params["callWindowEndsAt"] = call_window_ends_at
     if options:
         params["options"] = options
     if placeholder:
