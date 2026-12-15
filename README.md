@@ -268,6 +268,13 @@ hermes gateway restart
 `hermes config set` saves both in `~/.hermes/.env`, which a gateway running as a
 service also loads. An `export` in your shell profile reaches only a Hermes you
 start from that shell.
+
+A gated tool never starts a phone call. The plugin waits on a gated call for
+at most 55 seconds (25 by default, inside Hermes's 30-second callback timeout),
+which is too short for a call to ring, so the question reaches you as a push
+only. Hermes' dangerous-command approvals and `pushary_ask` questions can ring
+when calls are on.
+
 On a gateway that serves several profiles, a profile's list adds
 to the list the gateway was started with; it never removes a tool from it.
 
