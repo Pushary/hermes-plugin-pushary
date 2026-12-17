@@ -1233,6 +1233,33 @@ class SessionCommandTest(unittest.TestCase):
         self.assertTrue(api._write_pending("s1", receipt, exclusive=True))
         self.assertFalse(api._write_pending("s1", receipt, exclusive=True))
 
+    def test_a_torn_receipt_does_not_wedge_the_session(self):
+        torn = api._pending_path("s1")
+        torn.write_text("{", encoding="utf-8")
+        written_long_ago = time.time() - 60
+        os.utime(torn, (written_long_ago, written_long_ago))
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({
+            "pendingCommand": "run",
+            "pendingCommandId": "00000000-0000-4000-8000-000000000001",
+        }).encode("utf-8")
+        ack_response = mock.MagicMock()
+        ack_response.__enter__.return_value.status = 200
+        with mock.patch.object(api.urllib.request, "urlopen", side_effect=[response, ack_response]):
+            result = api.agent_event("user_prompt", "s1", can_drain=True)
+
+        self.assertEqual(result["pendingCommand"], "run")
+        saved = api._read_pending("s1")
+        self.assertEqual(saved["id"], "00000000-0000-4000-8000-000000000001")
+        self.assertTrue(saved["delivered"])
+
+    def test_a_receipt_still_being_written_is_left_for_its_writer(self):
+        torn = api._pending_path("s1")
+        torn.write_text("{", encoding="utf-8")
+
+        self.assertIsNone(api._read_pending("s1"))
+        self.assertTrue(torn.exists())
+
     def test_session_finalize_withdraws_the_command_consumer(self):
         with mock.patch.object(api, "agent_event", return_value={}) as report:
             plugin._on_session_start(session_id="s1")

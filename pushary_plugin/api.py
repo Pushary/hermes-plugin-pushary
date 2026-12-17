@@ -19,6 +19,7 @@ SERVER_BASE = f"{BASE_URL}/api/v1/server"
 GATE_PATH = "/api/agent/gate"
 
 PENDING_DIR = Path.home() / ".pushary" / "run" / "hermes-commands"
+TORN_RECEIPT_GRACE_SECONDS = 5
 
 
 def _pending_path(session_id):
@@ -27,17 +28,33 @@ def _pending_path(session_id):
     return PENDING_DIR / f"{name}.json"
 
 
+def _remove_torn_pending(path):
+    try:
+        if time.time() - path.stat().st_mtime >= TORN_RECEIPT_GRACE_SECONDS:
+            path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _read_pending(session_id):
     path = _pending_path(session_id)
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(value.get("id"), str) or not isinstance(value.get("text"), str):
+        raw = path.read_text(encoding="utf-8")
+    except Exception:
+        return None
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, dict) \
+                or not isinstance(value.get("id"), str) \
+                or not isinstance(value.get("text"), str):
+            _remove_torn_pending(path)
             return None
         if value.get("expiresAtMs", 0) <= int(time.time() * 1000):
             path.unlink(missing_ok=True)
             return None
         return value
     except Exception:
+        _remove_torn_pending(path)
         return None
 
 
