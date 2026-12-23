@@ -13,7 +13,7 @@ Built for Hermes Agent and Hermes Desktop. The same Pushary account also covers 
 ## Questions this answers
 
 - **How do I approve Hermes commands from my phone?** Run `npx -y pushary@latest setup --agents hermes`. Hermes's dangerous-command prompt then goes to your phone with the same choices: allow once, allow for this session, always allow, or deny.
-- **Can Hermes call my phone when it needs an approval?** Yes, on any paid plan. Turn on calls and confirm your number. If you haven't answered the push after a minute, Pushary calls, reads the request and sends your spoken answer back to Hermes.
+- **Can Hermes call my phone when it needs an approval?** Yes, on Agent, Agent Pro and Team. Turn on calls and confirm your number. If you haven't answered the push after a minute, Pushary calls, reads the request and sends your spoken answer back to Hermes.
 - **How do I know when a Hermes task finishes or fails?** Each turn end is reported, and the push says whether the run finished or failed.
 - **Can Hermes ask me a question while I'm away?** Yes. Hermes uses `pushary_ask` to send a yes or no, a choice or a short text question, and waits for your answer.
 - **Is it free?** The plugin is MIT. Phone delivery needs a Pushary plan, from $9.99 a month on the web. New customers start with a 3-day trial, card required.
@@ -52,8 +52,8 @@ Each plan starts with a 3-day trial for new customers. During the trial, Agent, 
 | Plan | Price | What you get |
 | --- | --- | --- |
 | [Agent](https://pushary.com/pricing?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme) | $9.99 a month | One person and every AI agent they run. Approve, deny or answer from your phone or Mac. 10 call minutes a month. |
-| [Agent Pro](https://pushary.com/pricing?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme) | $19.99 a month | Everything in Agent, plus unlimited notifications, budgets and priority support. 20 call minutes a month. |
-| [Team](https://pushary.com/teams?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme) | $59 a month for 5 people, $12 for each extra person | Each person gets their own agent’s questions. On supported hooks, route a step such as a production deploy to the teammate who approves it. See who answered in the shared record. Includes export and 60 shared call minutes a month. |
+| [Agent Pro](https://pushary.com/pricing?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme) | $19.99 a month | Everything in Agent, plus unlimited notifications, budgets, CSV or JSON export and priority support. 20 call minutes a month. |
+| [Team](https://pushary.com/teams?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme) | $59 a month for 5 people, $12 for each extra person | Each person gets their own agent’s questions. On supported hooks, route a step such as a production deploy to the teammate who approves it. See who answered in the shared record. Includes everything in Agent Pro and 60 shared call minutes a month. |
 
 Missed the push? Pushary can call you, by default after 1 minute, and read the request. You approve it, say no or tell the agent what to do. Calls need a confirmed phone number and work in English, German, French and Dutch. [Phone calls](https://pushary.com/calls?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme) · [Calls for Hermes](https://pushary.com/hermes-phone-call?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme) · [How calls work](https://pushary.com/docs/agents/phone-calls?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme)
 
@@ -107,7 +107,7 @@ from its own virtualenv. There, you can install the package with that
 virtualenv's Python and add `pushary` to `plugins.enabled`:
 
 ```bash
-~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.22
+~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.23
 ```
 
 ## Setup
