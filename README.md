@@ -57,7 +57,7 @@ Each plan starts with a 3-day trial for new customers. During the trial, Agent, 
 
 Missed the push? Pushary can call you, by default after 1 minute, and read the request. You approve it, say no or tell the agent what to do. Calls need a confirmed phone number and work in English, German, French and Dutch. [Phone calls](https://pushary.com/calls?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme) · [Calls for Hermes](https://pushary.com/hermes-phone-call?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme) · [How calls work](https://pushary.com/docs/agents/phone-calls?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme)
 
-The two Partner tools listed under Tools need a [Partner plan](https://pushary.com/partners?utm_source=github&utm_medium=oss-adapter&utm_campaign=hermes-plugin&utm_content=readme), from $99 a month.
+The two Partner tools listed under Tools need a [Partner plan](https://pushary.com/partners?utm_source=github&utm_medium=oss-adapter&utm_campaign=pushary-hermes&utm_content=readme), from $99 a month.
 
 ## Install
 
