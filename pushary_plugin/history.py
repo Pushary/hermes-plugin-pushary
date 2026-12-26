@@ -311,7 +311,7 @@ def _helper_folder(command: list[str]) -> str | None:
     return os.path.dirname(command[0]) if os.name == "nt" else None
 
 
-def _registration_environment(key: str) -> dict[str, str]:
+def registration_environment(key: str) -> dict[str, str]:
     return {**_helper_environment(), "PUSHARY_API_KEY": key, "PUSHARY_BASE_URL": api.BASE_URL}
 
 
@@ -324,7 +324,7 @@ def _cached_pushary_app(root: Path) -> Path | None:
     return cached if cached is not None and cached.is_absolute() else None
 
 
-def _is_executable_file(path: Path) -> bool:
+def is_executable_file(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
@@ -332,7 +332,7 @@ def _native_helper(root: Path) -> Path | None:
     bridge = (root / "bin" / "pushary-bridge").resolve(strict=True)
     apps = (SYSTEM_APPLICATIONS / PUSHARY_APP_NAME, Path.home() / "Applications" / PUSHARY_APP_NAME, _cached_pushary_app(root))
     candidates = (bridge.parent / NATIVE_HELPER_NAME, *(app / PUSHARY_APP_HELPER for app in apps if app is not None))
-    return next((helper for helper in candidates if _is_executable_file(helper)), None)
+    return next((helper for helper in candidates if is_executable_file(helper)), None)
 
 
 def _is_owner_only_file(info: os.stat_result) -> bool:
@@ -360,12 +360,12 @@ def _is_recorded_command(value: object) -> bool:
 
 def _runnable_recorded_command(command: list[str]) -> list[str] | None:
     runtime, entry = (Path(part) for part in command)
-    if not runtime.is_absolute() or not entry.is_absolute() or not _is_executable_file(runtime) or not entry.is_file():
+    if not runtime.is_absolute() or not entry.is_absolute() or not is_executable_file(runtime) or not entry.is_file():
         return None
     return [str(runtime), str(entry)]
 
 
-def _recorded_cli_helper(root: Path) -> list[str] | None:
+def recorded_cli_helper(root: Path) -> list[str] | None:
     if os.name == "nt":
         return None
     try:
@@ -386,9 +386,9 @@ def _path_before_npm_changed_it(entries: list[str]) -> list[str]:
     return entries[markers[-1] + 1:] if markers else entries
 
 
-def _helper_on_path() -> str | None:
+def command_on_path(name: str) -> str | None:
     if os.name != "nt":
-        return shutil.which(CLI_HELPER_NAME)
+        return shutil.which(name)
     extensions = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
     for entry in _path_before_npm_changed_it(os.get_exec_path()):
         directory = PureWindowsPath(entry)
@@ -397,17 +397,17 @@ def _helper_on_path() -> str | None:
         for extension in extensions:
             if extension.upper() not in {".EXE", ".COM", ".CMD", ".BAT"}:
                 continue
-            candidate = str(directory / (CLI_HELPER_NAME + extension))
+            candidate = str(directory / (name + extension))
             if os.path.isfile(candidate):
                 return candidate
     return None
 
 
 def _cli_helper(root: Path) -> list[str] | None:
-    recorded = _recorded_cli_helper(root)
+    recorded = recorded_cli_helper(root)
     if recorded is not None:
         return recorded
-    on_path = _helper_on_path()
+    on_path = command_on_path(CLI_HELPER_NAME)
     return [on_path] if on_path else None
 
 
@@ -451,7 +451,7 @@ def _file_state(path: Path | None) -> tuple[int, ...] | None:
 
 def _authorization_inputs(key: str) -> tuple[object, ...]:
     root = Path.home() / ".pushary"
-    helper = _helper_on_path()
+    helper = command_on_path(CLI_HELPER_NAME)
     sources = (root / "native-transcript-consent.json", root / "bridge-auth", root / "bridge-auth" / "agent-key.json",
                root / "machine-id", root / "bin" / "pushary-bridge", api.pushary_config_path(),
                Path(helper) if helper else None, root / CLI_HELPER_RECORD if os.name != "nt" else None)
@@ -585,7 +585,7 @@ def _export_loop(database_path: Path, session_id: str, key: str, command: list[s
             if ending or time.monotonic() >= next_registration:
                 payload = {"session_id": session_id, "cwd": str(database_path.parent), "transcript_path": str(path),
                            "hook_event_name": "SessionEnd" if ending else "SessionStart"}
-                result = subprocess.run(command, input=json.dumps(payload), text=True, env=_registration_environment(key),
+                result = subprocess.run(command, input=json.dumps(payload), text=True, env=registration_environment(key),
                                         cwd=_helper_folder(command), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         timeout=5, check=False)
                 if result.returncode != 0:

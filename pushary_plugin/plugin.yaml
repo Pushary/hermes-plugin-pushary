@@ -1,5 +1,5 @@
 name: pushary
-version: 1.0.23
+version: 1.0.24
 description: Push notifications and human-in-the-loop for Hermes Agent via Pushary
 author: RalphNex OU
 requires_env:
@@ -23,6 +23,9 @@ provides_tools:
   - pushary_propose_scope
   - pushary_enroll
   - pushary_ask_end_user
+  - pushary_bus_sessions
+  - pushary_bus_send
+  - pushary_bus_inbox
 provides_hooks:
   - pre_llm_call
   - pre_tool_call

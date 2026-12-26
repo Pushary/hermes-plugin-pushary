@@ -1,7 +1,7 @@
 import json
 import time
 import uuid
-from . import api, identity
+from . import agent_bus, api, identity
 
 CONTEXT_FIELDS = {
     "summary": "summary",
@@ -147,6 +147,37 @@ def pushary_propose_scope(params, **kwargs):
         return json.dumps(result)
     except Exception as e:
         return json.dumps({"error": str(e)})
+
+
+BUS_SEND_FIELDS = {
+    "to": "to",
+    "text": "text",
+    "kind": "kind",
+    "in_reply_to": "inReplyTo",
+    "approval_id": "approvalId",
+}
+
+
+def _bus_call(tool, arguments, session_id):
+    try:
+        return json.dumps(agent_bus.call(session_id or identity.session_id(), tool, arguments))
+    except Exception as exc:
+        return json.dumps({"error": str(exc)})
+
+
+def pushary_bus_sessions(params, session_id=None, **kwargs):
+    return _bus_call(agent_bus.SESSIONS_TOOL, {}, session_id)
+
+
+def pushary_bus_send(params, session_id=None, **kwargs):
+    arguments = {field: params[name] for name, field in BUS_SEND_FIELDS.items() if params.get(name) is not None}
+    if len(str(arguments.get("text", "")).encode("utf-8", "replace")) > agent_bus.MAX_TEXT_BYTES:
+        return json.dumps({"error": f"The text is too long: the agent bus takes at most {agent_bus.MAX_TEXT_BYTES} bytes."})
+    return _bus_call(agent_bus.SEND_TOOL, arguments, session_id)
+
+
+def pushary_bus_inbox(params, session_id=None, **kwargs):
+    return _bus_call(agent_bus.INBOX_TOOL, {}, session_id)
 
 
 def pushary_enroll(params, **kwargs):

@@ -27,7 +27,7 @@ def tearDownModule():
 
 
 class FakeCtx:
-    def register_tool(self, name, toolset, schema, handler, description=""):
+    def register_tool(self, name, toolset, schema, handler, description="", check_fn=None):
         pass
 
     def register_hook(self, hook_name, callback):

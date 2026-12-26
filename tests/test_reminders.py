@@ -11,7 +11,7 @@ class ReminderTests(unittest.TestCase):
         manifest = (Path(plugin.__file__).parent / 'plugin.yaml').read_text()
         tools_block = manifest.split('provides_tools:\n', 1)[1].split('provides_hooks:', 1)[0]
         advertised = {line.strip()[2:] for line in tools_block.splitlines() if line.strip().startswith('- ')}
-        self.assertEqual(advertised, {registration[0] for registration in plugin.TOOL_REGISTRATIONS})
+        self.assertEqual(advertised, {registration[0] for registration in (*plugin.TOOL_REGISTRATIONS, *plugin.BUS_TOOL_REGISTRATIONS)})
 
     def test_reminder_uses_server_scheduler_and_preserves_identity(self):
         with mock.patch.object(api, '_mcp_call', return_value={'pending': []}) as call:

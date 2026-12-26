@@ -107,7 +107,7 @@ from its own virtualenv. There, you can install the package with that
 virtualenv's Python and add `pushary` to `plugins.enabled`:
 
 ```bash
-~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.23
+~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.24
 ```
 
 ## Setup
@@ -154,6 +154,13 @@ setup and the Mac app keep it.
   Hermes showed, the choices it offered, and how it ended. Hermes Desktop lists
   recent approvals from there. Records older than a day are removed the next
   time Hermes asks for an approval, except one still waiting inside its timeout.
+- **Messages between agents.** Each Hermes chat that uses the agent bus starts one local
+  `pushary-mcp` process from the Pushary app or CLI, at most eight at a time, and stops it when the
+  chat ends. The process gets `PUSHARY_API_KEY`, your proxy settings and a short list of system
+  variables, not the rest of the Hermes environment. When the Pushary app is installed, its helper
+  is used, and it checks the plan and asks for approval with the account signed in to the app, not
+  with the key in Hermes. Messages stay in private files under `~/.pushary/bus`. An instruction
+  for another agent is sent to Pushary, because you approve it first.
 - **Credentials.** `PUSHARY_API_KEY`, as described under Setup.
 - **Usage report.** Once each time Hermes starts, the plugin reports that it
   loaded, with the plugin and Hermes versions. A copy from Hermes's catalog, or
@@ -171,6 +178,17 @@ setup and the Mac app keep it.
 | `pushary_propose_scope` | Agree the boundary of a run once: file globs, or a recorded promise when it changes no files |
 | `pushary_enroll` | Connect one of your own end-users' phones (Partner plan) |
 | `pushary_ask_end_user` | Ask one of your own end-users, fail-closed (Partner plan) |
+| `pushary_bus_sessions` | List the other agent sessions on this computer (Agent Pro and up) |
+| `pushary_bus_send` | Send a message to one of them; an instruction asks you first |
+| `pushary_bus_inbox` | Read what they sent to this chat |
+
+### Messages between agents
+
+With Agent Pro or above, a Hermes chat can exchange messages with Claude Code, Codex and other
+agents on the same computer. The three `pushary_bus_*` tools show up when the Pushary app or CLI is
+installed there. Hermes reads messages when it calls `pushary_bus_inbox`; at the start of a turn the
+plugin tells it once when new ones are waiting. A message never wakes an idle chat. Set
+`PUSHARY_AGENT_BUS_OFF=1` to turn this off.
 
 ## Approving from your phone
 

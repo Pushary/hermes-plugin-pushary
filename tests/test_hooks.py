@@ -44,7 +44,7 @@ class FakeCtx:
         self.transport = None
         self.section = None
 
-    def register_tool(self, name, toolset, schema, handler, description=""):
+    def register_tool(self, name, toolset, schema, handler, description="", check_fn=None):
         self.tools.append((name, schema, handler))
 
     def register_hook(self, hook_name, callback):
@@ -175,7 +175,7 @@ class RegistrationTest(unittest.TestCase):
         ctx = LegacyCtx()
         plugin.register(ctx)
         self.assertIsNone(ctx.transport)
-        self.assertEqual(len(ctx.tools), len(plugin.TOOL_REGISTRATIONS))
+        self.assertEqual(len(ctx.tools), len(plugin.TOOL_REGISTRATIONS) + len(plugin.BUS_TOOL_REGISTRATIONS))
 
 
 class GateBudgetTest(unittest.TestCase):

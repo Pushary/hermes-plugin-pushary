@@ -644,7 +644,7 @@ class HistoryTests(unittest.TestCase):
             history._export_loop(database, "session", "fixture", [helper, "hermes"], ending)
         self.assertEqual(run.call_count, 1, "the final export registers its snapshot")
         self.assertEqual(run.call_args.kwargs["cwd"], folder)
-        self.assertEqual(run.call_args.kwargs["env"], history._registration_environment("fixture"))
+        self.assertEqual(run.call_args.kwargs["env"], history.registration_environment("fixture"))
 
     @unittest.skipIf(os.name == "nt", "Windows runs helpers in their own folder")
     def test_posix_helpers_keep_the_working_folder_and_environment_they_had(self):
@@ -702,23 +702,23 @@ class HistoryTests(unittest.TestCase):
         record = root / history.CLI_HELPER_RECORD
         with mock.patch.object(history.shutil, "which", return_value=None):
             _write_cli_helper_record(root, good)
-            self.assertIsNotNone(history._recorded_cli_helper(root))
+            self.assertIsNotNone(history.recorded_cli_helper(root))
             record.chmod(0o644)
-            self.assertIsNone(history._recorded_cli_helper(root), "readable or writable by others")
+            self.assertIsNone(history.recorded_cli_helper(root), "readable or writable by others")
             for command in (["node", str(entry)], [str(runtime)], [str(runtime), str(entry), "extra"],
                             [str(runtime), str(Path.home() / "missing.js")], [str(entry), str(entry)]):
                 _write_cli_helper_record(root, command)
-                self.assertIsNone(history._recorded_cli_helper(root), command)
+                self.assertIsNone(history.recorded_cli_helper(root), command)
             record.write_text(json.dumps({"version": 2, "command": good}))
-            self.assertIsNone(history._recorded_cli_helper(root))
+            self.assertIsNone(history.recorded_cli_helper(root))
             record.write_text("not json")
-            self.assertIsNone(history._recorded_cli_helper(root))
+            self.assertIsNone(history.recorded_cli_helper(root))
             record.unlink()
             elsewhere = Path.home() / "elsewhere.json"
             elsewhere.write_text(json.dumps({"version": 1, "command": good}))
             elsewhere.chmod(0o600)
             record.symlink_to(elsewhere)
-            self.assertIsNone(history._recorded_cli_helper(root), "a linked record")
+            self.assertIsNone(history.recorded_cli_helper(root), "a linked record")
             self.assertIsNone(history._registration_command("fixture"))
 
     @unittest.skipIf(os.name == "nt", "ownership and FIFOs are POSIX")
@@ -729,16 +729,16 @@ class HistoryTests(unittest.TestCase):
         entry.parent.mkdir(parents=True)
         entry.write_text("")
         record = _write_cli_helper_record(root, [str(runtime), str(entry)])
-        self.assertIsNotNone(history._recorded_cli_helper(root))
+        self.assertIsNotNone(history.recorded_cli_helper(root))
         with mock.patch.object(history.os, "getuid", return_value=os.getuid() + 1):
-            self.assertIsNone(history._recorded_cli_helper(root), "another user's record")
+            self.assertIsNone(history.recorded_cli_helper(root), "another user's record")
         record.write_text(json.dumps({"version": 1, "command": [str(runtime), str(entry)], "padding": "x" * history.CLI_HELPER_RECORD_MAX_BYTES}))
-        self.assertIsNone(history._recorded_cli_helper(root), "larger than any record setup writes")
+        self.assertIsNone(history.recorded_cli_helper(root), "larger than any record setup writes")
         record.write_text("[" * (history.CLI_HELPER_RECORD_MAX_BYTES - 1))
-        self.assertIsNone(history._recorded_cli_helper(root), "nesting deep enough to exhaust the parser")
+        self.assertIsNone(history.recorded_cli_helper(root), "nesting deep enough to exhaust the parser")
         record.unlink()
         os.mkfifo(record, 0o600)
-        self.assertIsNone(history._recorded_cli_helper(root), "a FIFO must not block the gateway")
+        self.assertIsNone(history.recorded_cli_helper(root), "a FIFO must not block the gateway")
 
     @unittest.skipIf(os.name == "nt", "links and FIFOs are POSIX")
     def test_a_record_swapped_after_it_was_checked_is_refused_when_opened(self):
@@ -753,11 +753,11 @@ class HistoryTests(unittest.TestCase):
         regular_file = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, os.getuid(), os.getgid(), 64, 0, 0, 0))
         with mock.patch.object(Path, "lstat", return_value=regular_file):
             record.symlink_to(elsewhere)
-            self.assertIsNone(history._recorded_cli_helper(root), "a link swapped in after the check")
+            self.assertIsNone(history.recorded_cli_helper(root), "a link swapped in after the check")
             record.unlink()
             os.mkfifo(record, 0o600)
             results = []
-            reader = threading.Thread(target=lambda: results.append(history._recorded_cli_helper(root)), daemon=True)
+            reader = threading.Thread(target=lambda: results.append(history.recorded_cli_helper(root)), daemon=True)
             reader.start()
             reader.join(2.0)
             waited_for_a_writer = reader.is_alive()

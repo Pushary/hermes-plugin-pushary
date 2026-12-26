@@ -27,7 +27,7 @@ class RegistrationRecorder:
     def register_hook(self, hook_name, callback):
         self.hooks[hook_name] = callback
 
-    def register_tool(self, name, toolset, schema, handler, description=""):
+    def register_tool(self, name, toolset, schema, handler, description="", check_fn=None):
         return None
 
     def register_skill(self, name, path):

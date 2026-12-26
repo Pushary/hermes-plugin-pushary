@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import api, approval, approval_coverage, gate, history, host, identity, installation, schemas, shared_rules, tools
+from . import agent_bus, api, approval, approval_coverage, gate, history, host, identity, installation, schemas, shared_rules, tools
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +70,17 @@ TOOL_REGISTRATIONS = (
      "Ask one of your own end-users and block on a fail-closed answer (Partner plan)"),
 )
 
+BUS_TOOL_REGISTRATIONS = (
+    ("pushary_bus_sessions", schemas.PUSHARY_BUS_SESSIONS, "pushary_bus_sessions",
+     "List the other agent sessions on this computer"),
+    ("pushary_bus_send", schemas.PUSHARY_BUS_SEND, "pushary_bus_send",
+     "Send a message to another agent session on this computer"),
+    ("pushary_bus_inbox", schemas.PUSHARY_BUS_INBOX, "pushary_bus_inbox",
+     "Read messages from other agent sessions on this computer"),
+)
+
+SUBAGENT_PLATFORM = "subagent"
+
 _session_totals = {"tools": 0, "errors": 0}
 _last_turn = {"completed": False, "interrupted": False}
 _plugin_activity = {"attempted": False}
@@ -86,6 +97,15 @@ def register(ctx):
             schema=schema,
             handler=getattr(tools, handler_name),
             description=description,
+        )
+    for name, schema, handler_name, description in BUS_TOOL_REGISTRATIONS:
+        ctx.register_tool(
+            name=name,
+            toolset="pushary",
+            schema=schema,
+            handler=getattr(tools, handler_name),
+            description=description,
+            check_fn=agent_bus.is_available,
         )
 
     hooks = {
@@ -116,7 +136,7 @@ def register(ctx):
 
     logger.info(
         "[pushary] Plugin registered: %d tools, %d hooks, approval transport %s",
-        len(TOOL_REGISTRATIONS),
+        len(TOOL_REGISTRATIONS) + len(BUS_TOOL_REGISTRATIONS),
         len(hooks),
         "registered" if transport else "unavailable",
     )
@@ -476,21 +496,38 @@ def _report_plugin_active_once(session_id):
     return report
 
 
-def _on_pre_llm_call(session_id=None, **kwargs):
-    identity.remember_session(session_id)
-    history.start_history(session_id, kwargs.get("parent_session_id"))
+def _instruction_context():
     if not api.is_configured() or not identity.session_id():
         return None
     result = api.agent_event("user_prompt", identity.session_id(), can_drain=True)
     command = result.get("pendingCommand") if isinstance(result, dict) else None
     if not isinstance(command, str) or not command.strip():
         return None
-    return {
-        "context": (
-            "The operator sent this instruction to the current Hermes session "
-            f"from Pushary:\n\n{command.strip()}"
-        )
-    }
+    return (
+        "The operator sent this instruction to the current Hermes session "
+        f"from Pushary:\n\n{command.strip()}"
+    )
+
+
+def _agent_bus_context(session_id, parent_session_id, platform):
+    try:
+        if platform == SUBAGENT_PLATFORM:
+            agent_bus.remember_subagent(session_id, parent_session_id)
+            return None
+        agent_bus.join(session_id)
+        return agent_bus.unread_notice(session_id)
+    except Exception as exc:
+        logger.debug("[pushary] agent bus unavailable for this turn: %s", exc)
+        return None
+
+
+def _on_pre_llm_call(session_id=None, **kwargs):
+    identity.remember_session(session_id)
+    parent_session_id = kwargs.get("parent_session_id")
+    history.start_history(session_id, parent_session_id)
+    bus_context = _agent_bus_context(session_id, parent_session_id, kwargs.get("platform"))
+    parts = [part for part in (_instruction_context(), bus_context) if part]
+    return {"context": "\n\n".join(parts)} if parts else None
 
 
 def _report_session_event(event, session_id, can_drain=False, error=None):
@@ -532,6 +569,7 @@ def _on_session_end(session_id=None, completed=False, interrupted=False, failed=
 
 def _on_session_finalize(session_id=None, **kwargs):
     _withdraw_gated_questions(session_id, None)
+    agent_bus.leave(session_id or identity.session_id())
     history.stop_history(session_id or identity.session_id())
     _report_session_event("session_closed", session_id or identity.session_id())
     tool_count = _session_totals["tools"]
