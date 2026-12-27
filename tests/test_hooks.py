@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import pushary_plugin as plugin
-from pushary_plugin import api, approval, gate, history, host, identity, installation, tools
+from pushary_plugin import agent_bus, api, approval, gate, history, host, identity, installation, tools
 
 REAL_GATE_BUDGET = host.gate_budget_seconds
 TEST_GATE_BUDGET_SECONDS = 0.3
@@ -1645,6 +1645,72 @@ class TransportTimeoutTests(unittest.TestCase):
             ]:
                 api._mcp_call(name, params)
                 self.assertEqual(send.call_args.kwargs["timeout"], expected)
+
+
+class BadlyPastedKeyTests(unittest.TestCase):
+    MALFORMED_KEYS = ("pk_fake.sk_fa\nke", "pk_fake.sk_fa\r\nke", "pk_fake.sk_fa ke", "pk_fake.sk_fa\u2026ke")
+
+    def setUp(self):
+        reset_state()
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        unreachable = mock.patch.multiple(api, BASE_URL="http://127.0.0.1:9", SERVER_BASE="http://127.0.0.1:9/api/v1/server")
+        unreachable.start()
+        self.addCleanup(unreachable.stop)
+
+    def assert_refused_without_the_key(self, text):
+        self.assertIn("PUSHARY_API_KEY has a space", text)
+        self.assertNotIn("sk_fa", text)
+        self.assertNotIn("pk_fake", text)
+
+    def test_the_model_reads_what_is_wrong_but_never_the_key(self):
+        for key in self.MALFORMED_KEYS:
+            os.environ["PUSHARY_API_KEY"] = key
+            with self.subTest(key=key):
+                self.assert_refused_without_the_key(api._mcp_call("list_questions", {})["error"])
+                self.assert_refused_without_the_key(api._rest_call("GET", "/decisions/d")["error"])
+                self.assert_refused_without_the_key(api.agent_event("user_prompt", "session-1")["error"])
+
+    def test_the_agent_bus_fails_without_the_key(self):
+        os.environ["PUSHARY_API_KEY"] = self.MALFORMED_KEYS[0]
+        with mock.patch.object(agent_bus, "is_available", return_value=True), \
+                mock.patch.object(agent_bus, "helper_commands", return_value=[["pushary-bus"]]), \
+                mock.patch.object(agent_bus, "_connect_helper", side_effect=AssertionError("started")):
+            with self.assertRaises(agent_bus.BusError) as raised:
+                agent_bus._start_helper()
+        self.assert_refused_without_the_key(str(raised.exception))
+
+    def test_a_gated_tool_stays_blocked(self):
+        os.environ["PUSHARY_GATE_TOOLS"] = "terminal"
+        for key in self.MALFORMED_KEYS:
+            os.environ["PUSHARY_API_KEY"] = key
+            with self.subTest(key=key):
+                self.assertTrue(api.is_configured())
+                self.assertEqual(plugin._on_pre_tool_call(tool_name="terminal", args={"command": "rm notes.md"}, session_id="session-1")["action"], "block")
+
+    def test_blank_space_around_the_key_is_ignored(self):
+        sent = []
+
+        def refuse(request, *args, **kwargs):
+            sent.append(request.get_header("Authorization"))
+            raise OSError("offline")
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            config.write_text(json.dumps({"apiKey": "pk_fake.sk_fake\n"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"PUSHARY_CONFIG_FILE": str(config)}), \
+                    mock.patch.object(installation, "follows_catalog_rules", return_value=False), \
+                    mock.patch.object(api.urllib.request, "urlopen", refuse):
+                api._mcp_call("list_questions", {})
+                os.environ["PUSHARY_API_KEY"] = " pk_fake.sk_fake\r\n"
+                api._mcp_call("list_questions", {})
+        self.assertEqual(sent, ["Bearer pk_fake.sk_fake"] * 2)
+
+    def test_only_blank_space_counts_as_no_key(self):
+        os.environ["PUSHARY_API_KEY"] = " \n"
+        with mock.patch.object(installation, "follows_catalog_rules", return_value=True):
+            self.assertFalse(api.is_configured())
 
 
 def write_install_marker(directory, **fields):

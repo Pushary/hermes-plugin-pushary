@@ -269,7 +269,11 @@ def _helper_environment(key):
 def _start_helper():
     if not is_available():
         raise BusError(UNAVAILABLE_MESSAGE)
-    folder, environment = _existing_session_folder(), _helper_environment(api._get_api_key())
+    try:
+        key = api._get_api_key()
+    except api.MalformedKeyError as error:
+        raise BusError(str(error)) from None
+    folder, environment = _existing_session_folder(), _helper_environment(key)
     for command in helper_commands():
         try:
             return _connect_helper(command, folder, environment)

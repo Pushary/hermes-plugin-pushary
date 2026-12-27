@@ -542,6 +542,13 @@ def _write_changed_snapshot(path: Path, session_id: str, messages: list[dict[str
     return digest
 
 
+def _key_was_replaced(key: str) -> bool:
+    try:
+        return api._get_api_key() != key
+    except api.MalformedKeyError:
+        return True
+
+
 def _export_loop(database_path: Path, session_id: str, key: str, command: list[str], stop: threading.Event) -> None:
     binding = hashlib.sha256((api.BASE_URL.rstrip("/") + "\0" + key + "\0" + str(database_path)).encode()).hexdigest()
     path = _history_root() / binding / f"{session_id}.json"
@@ -554,7 +561,7 @@ def _export_loop(database_path: Path, session_id: str, key: str, command: list[s
     revoked = False
     try:
         while True:
-            if api._get_api_key() != key or _authorized_command(key) != command:
+            if _key_was_replaced(key) or _authorized_command(key) != command:
                 revoked = True
                 break
             ending = stop.is_set()

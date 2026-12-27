@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sys
@@ -344,6 +345,19 @@ class HistoryTests(unittest.TestCase):
                 history.start_history("session")
                 authorize.assert_not_called()
                 ask.assert_not_called()
+
+    def test_a_key_that_becomes_unusable_while_a_session_runs_removes_its_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(Path, "home", return_value=Path(directory)):
+            database = Path(directory) / "state.db"
+            binding = hashlib.sha256((history.api.BASE_URL.rstrip("/") + "\0profile-key\0" + str(database)).encode()).hexdigest()
+            snapshot = history._history_root() / binding / "session.json"
+            snapshot.parent.mkdir(parents=True)
+            snapshot.write_text("{}")
+            with mock.patch.dict(os.environ, {"PUSHARY_API_KEY": "profile\nkey"}), \
+                    mock.patch.object(history.logger, "warning") as warning:
+                history._export_loop(database, "session", "profile-key", ["helper"], threading.Event())
+            self.assertFalse(snapshot.exists())
+            warning.assert_not_called()
 
     def test_snapshots_expire_after_the_cli_registration_lifetime(self):
         with tempfile.TemporaryDirectory() as directory:

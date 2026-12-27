@@ -13,6 +13,7 @@ from . import host, identity, installation
 
 BASE_URL = os.environ.get("PUSHARY_BASE_URL", "https://pushary.com")
 API_KEY_VARIABLE = "PUSHARY_API_KEY"
+PRINTABLE_WITHOUT_SPACES = re.compile(r"[\x21-\x7e]+")
 PLUGIN_ACTIVE_EVENT = "agent_hook_active"
 PLUGIN_ACTIVE_TIMEOUT_SECONDS = 3
 SERVER_BASE = f"{BASE_URL}/api/v1/server"
@@ -136,12 +137,16 @@ def _parse_sse(body):
     return last
 
 
+class MalformedKeyError(ValueError):
+    pass
+
+
 def is_configured():
     return bool(_configured_key())
 
 
 def _configured_key():
-    key = host.profile_secret(API_KEY_VARIABLE)
+    key = (host.profile_secret(API_KEY_VARIABLE) or "").strip() or None
     if key or installation.follows_catalog_rules():
         return key
     return _key_in_pushary_config()
@@ -155,7 +160,7 @@ def pushary_config_path():
 def _key_in_pushary_config():
     try:
         value = json.loads(pushary_config_path().read_text(encoding="utf-8")).get("apiKey")
-        return value if isinstance(value, str) and value else None
+        return value.strip() or None if isinstance(value, str) else None
     except Exception:
         return None
 
@@ -166,6 +171,12 @@ def _get_api_key():
         raise ValueError(
             f"{API_KEY_VARIABLE} is not set. Save it in Hermes with: hermes config set {API_KEY_VARIABLE} <your key>, "
             "then restart Hermes. Get a key at https://pushary.com/sign-up?from=hermes"
+        )
+    if not PRINTABLE_WITHOUT_SPACES.fullmatch(key):
+        raise MalformedKeyError(
+            f"{API_KEY_VARIABLE} has a space, a line break or another character that no key has. Copy it again from "
+            f"https://pushary.com/dashboard/agent/settings, save it with: hermes config set {API_KEY_VARIABLE} <your key>, "
+            "then restart Hermes."
         )
     return key
 
@@ -297,7 +308,10 @@ def _request_timeout_seconds(tool_name, params):
 
 
 def _mcp_call(tool_name, params, timeout_seconds=None):
-    api_key = _get_api_key()
+    try:
+        api_key = _get_api_key()
+    except MalformedKeyError as error:
+        return {"error": str(error)}
     url = f"{BASE_URL}/api/mcp/mcp"
     payload = json.dumps({
         "jsonrpc": "2.0",
@@ -480,7 +494,10 @@ def _rest_call(method, path, body=None, params=None):
     "requires the Partner plan" message so the model can surface it rather than
     retrying blindly.
     """
-    api_key = _get_api_key()
+    try:
+        api_key = _get_api_key()
+    except MalformedKeyError as error:
+        return {"error": str(error)}
     url = f"{SERVER_BASE}{path}"
     if params:
         query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
