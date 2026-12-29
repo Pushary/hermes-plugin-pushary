@@ -206,6 +206,7 @@ const GATEWAY_OPEN = 'open'
 const SETTINGS_CHANGED_EVENT = `plugin.${PLUGIN_ID}.settings.changed`
 const TRANSPORT_COMMAND = 'hermes config set security.approval.transport pushary'
 const SIGN_UP_URL = 'https://pushary.com/sign-up?from=hermes'
+const NEW_ACCOUNT_TERMS = 'New accounts: 3 days free, then $9.99 a month, card needed.'
 const UNKNOWN_SURFACE = 'Pushary'
 const NOT_ANSWERED = 'Not answered'
 const UNNAMED_SUBJECT = 'A command Hermes flagged'
@@ -465,7 +466,8 @@ const SetupNotice = ({ setup, ctx }: { readonly setup: Setup; readonly ctx: Plug
       h(Muted, { text: 'Add your Pushary API key under Settings, Plugins, Pushary.' }),
       h('div', null, h(Button, {
         variant: 'secondary', size: 'xs', onClick: () => void ctx.os.openExternal(SIGN_UP_URL), children: 'Get a key'
-      })))
+      })),
+      h(Muted, { text: NEW_ACCOUNT_TERMS }))
   }
   if (!setup.transport) {
     return h('div', { style: STYLES.section },

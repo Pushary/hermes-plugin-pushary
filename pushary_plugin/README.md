@@ -4,7 +4,7 @@ Ask a question in Hermes and answer it on your phone. Try it with your own devic
 
 ## Connect your phone
 
-1. [Set up your Pushary Agent account](https://pushary.com/sign-up?from=ai-coding&utm_source=hermes-plugin&utm_medium=plugin&utm_campaign=always-on-first-answer&utm_content=catalog-setup). Pair your phone with that account and get its API key from Agent settings.
+1. [Set up your Pushary Agent account](https://pushary.com/sign-up?from=ai-coding&utm_source=hermes-plugin&utm_medium=plugin&utm_campaign=always-on-first-answer&utm_content=catalog-setup). New accounts: 3 days free, then $9.99 a month, card needed. Pair your phone with that account and get its API key from Agent settings.
 2. In your terminal, install the catalog plugin:
 
    ```sh

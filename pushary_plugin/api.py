@@ -170,7 +170,7 @@ def _get_api_key():
     if not key:
         raise ValueError(
             f"{API_KEY_VARIABLE} is not set. Save it in Hermes with: hermes config set {API_KEY_VARIABLE} <your key>, "
-            "then restart Hermes. Get a key at https://pushary.com/sign-up?from=hermes"
+            "then restart Hermes. Get a key at https://pushary.com/sign-up?from=hermes (new accounts: 3 days free, then $9.99 a month, card needed)."
         )
     if not PRINTABLE_WITHOUT_SPACES.fullmatch(key):
         raise MalformedKeyError(
