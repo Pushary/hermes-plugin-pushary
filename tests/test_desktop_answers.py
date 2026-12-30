@@ -231,8 +231,8 @@ class DesktopAnswerTest(unittest.TestCase):
         outcomes = [{"wait": {"return_value": {"answered": True, "value": "Allow once"}}}, {},
                     {"wait": {"side_effect": RuntimeError("network")}}]
         for patches in outcomes:
-            with self.subTest(patches=patches):
-                self.present(**patches)
+            with self.subTest(patches=patches), mock.patch.object(approval, "WITHDRAW_RESERVE_SECONDS", 0):
+                self.present(request=FakeRequest(timeout_seconds=0.2), **patches)
                 self.assertEqual(self.answers.waiting_here(0), ())
         with self.assertRaises(approval.TransportUnavailable):
             self.present(created={**CREATED, "noDevices": True}, cancel={"return_value": WITHDRAWN_HERE})

@@ -1,4 +1,5 @@
 import contextvars
+import http.server
 import json
 import os
 import threading
@@ -878,6 +879,38 @@ class PreToolCallTest(unittest.TestCase):
         self.assertEqual(identity.session_id(), "sess-abc")
 
 
+class _PusharyWithOneBadGateway:
+    def __enter__(self):
+        self.calls = []
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                name = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["params"]["name"]
+                fake.calls.append(name)
+                first_check = name == "wait_for_answer" and fake.calls.count(name) == 1
+                reply = {"correlationId": "c1"} if name == "ask_user" else {"answered": True, "value": "Allow once"}
+                body = b"" if first_check else json.dumps(
+                    {"result": {"content": [{"text": json.dumps(reply)}]}}).encode("utf-8")
+                self.send_response(502 if first_check else 200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                return None
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self._server.shutdown()
+        self._server.server_close()
+
+
 class ApprovalTransportTest(unittest.TestCase):
     def setUp(self):
         reset_state()
@@ -1010,6 +1043,39 @@ class ApprovalTransportTest(unittest.TestCase):
                     mock.patch.object(api, "cancel_question", return_value={"cancelled": True}):
                 self.assertEqual(approval.present(FakeRequest()), "deny")
                 self.assertEqual(poll.call_count, 1)
+
+    def test_one_failed_answer_check_keeps_the_question_open_until_the_yes(self):
+        yes = {"answered": True, "value": "Allow once"}
+        for failure in ({"error": "HTTP 502: Bad Gateway"}, RuntimeError("connection reset"), None, []):
+            with self.subTest(failure=failure), \
+                    mock.patch.object(approval, "FAILED_CHECK_PAUSE_SECONDS", 0.01), \
+                    mock.patch.object(api, "ask_user", return_value={"correlationId": "c1"}), \
+                    mock.patch.object(api, "wait_for_answer", side_effect=[failure, yes]) as poll, \
+                    mock.patch.object(api, "cancel_question") as cancel:
+                self.assertEqual(approval.present(FakeRequest()), "once")
+                self.assertEqual(poll.call_count, 2)
+                cancel.assert_not_called()
+
+    def test_checks_that_keep_failing_deny_and_withdraw_at_the_deadline(self):
+        with mock.patch.object(approval, "WITHDRAW_RESERVE_SECONDS", 0), \
+                mock.patch.object(approval, "FAILED_CHECK_PAUSE_SECONDS", 0.05), \
+                mock.patch.object(api, "ask_user", return_value={"correlationId": "c1"}), \
+                mock.patch.object(api, "wait_for_answer", return_value={"error": "HTTP 502: Bad Gateway"}) as poll, \
+                mock.patch.object(api, "cancel_question", return_value={"cancelled": True}) as cancel, \
+                self.assertLogs(approval.logger, "WARNING") as logged:
+            self.assertEqual(approval.present(FakeRequest(timeout_seconds=0.3)), "deny")
+        self.assertEqual(len(logged.records), 1)
+        self.assertGreater(poll.call_count, 1)
+        self.assertLess(poll.call_count, 10)
+        cancel.assert_called_once_with("c1")
+
+    def test_a_502_from_the_server_does_not_deny_a_command_the_user_then_allows(self):
+        with _PusharyWithOneBadGateway() as server, \
+                mock.patch.object(approval, "FAILED_CHECK_PAUSE_SECONDS", 0.01), \
+                mock.patch.dict(os.environ, {"PUSHARY_API_KEY": "pk_test.secret"}), \
+                mock.patch.object(api, "BASE_URL", server.url):
+            self.assertEqual(approval.present(FakeRequest()), "once")
+        self.assertEqual(server.calls, ["ask_user", "wait_for_answer", "wait_for_answer"])
 
     def test_late_answer_wins_withdrawal_race(self):
         with mock.patch.object(api, "ask_user", return_value={"correlationId": "c1", "status": "terminal"}), \

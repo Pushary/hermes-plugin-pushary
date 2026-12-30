@@ -20,6 +20,7 @@ POLL_CEILING_SECONDS = 50.0
 WITHDRAW_RESERVE_SECONDS = 10.0
 HOST_RETURN_MARGIN_SECONDS = 1.0
 LATE_ANSWER_POLL_MS = 1000
+FAILED_CHECK_PAUSE_SECONDS = 1.0
 
 REQUESTER_LIMIT = 64
 _requesters: Dict[str, contextvars.Context] = {}
@@ -354,6 +355,14 @@ def _present(request):
         _close_answer_slot(correlation_id)
 
 
+def _check_answer(correlation_id: str, timeout_ms: int) -> dict:
+    try:
+        answer = api.wait_for_answer(correlation_id, timeout_ms)
+    except Exception as failure:
+        return {"error": str(failure) or type(failure).__name__}
+    return answer if isinstance(answer, dict) else {"error": "Unreadable response from Pushary"}
+
+
 def _await_decision(request, created, correlation_id: str, offered, uses_select: bool,
                     answerability: RouteAnswerability, started_at: float, deadline: float, host_deadline: float):
     may_hand_back = answerability != ROUTED_ELSEWHERE
@@ -366,16 +375,25 @@ def _await_decision(request, created, correlation_id: str, offered, uses_select:
     handoff = may_hand_back and (nothing_was_delivered or bool(created.get("suppressed")))
     nobody_can_answer = not may_hand_back and nothing_was_delivered
     answer = created
+    checks_are_failing = False
     try:
         while not handoff and not nobody_can_answer and time.monotonic() < deadline:
             if _host_has_finished(request, correlation_id):
                 answer = {"handoffAction": "stop"}
                 break
             remaining = deadline - time.monotonic()
-            answer = api.wait_for_answer(correlation_id, int(min(POLL_CEILING_SECONDS, max(1.0, remaining)) * 1000))
+            checked = _check_answer(correlation_id, int(min(POLL_CEILING_SECONDS, max(1.0, remaining)) * 1000))
+            if checked.get("error"):
+                if not checks_are_failing:
+                    logger.warning("[pushary] could not check an approval, trying again until it runs out: %s", checked["error"])
+                checks_are_failing = True
+                time.sleep(min(FAILED_CHECK_PAUSE_SECONDS, max(0, deadline - time.monotonic())))
+                continue
+            checks_are_failing = False
+            answer = checked
             if answer.get("answered"):
                 return _answered(request, correlation_id, answer, offered, uses_select)
-            if _stopped(answer) or answer.get("error") or answer.get("status") in ("expired", "missing"):
+            if _stopped(answer) or answer.get("status") in ("expired", "missing"):
                 break
             # Some hosts/proxies return pending immediately instead of long-polling.
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
