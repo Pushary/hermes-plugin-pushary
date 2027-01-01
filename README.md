@@ -14,7 +14,7 @@ Built for Hermes Agent and Hermes Desktop. The same Pushary account also covers 
 
 - **How do I approve Hermes commands from my phone?** Run `npx -y pushary@latest setup --agents hermes`. Hermes's dangerous-command prompt then goes to your phone with the same choices: allow once, allow for this session, always allow, or deny.
 - **Can Hermes call my phone when it needs an approval?** Yes, on Agent, Agent Pro and Team. Turn on calls and confirm your number. If you haven't answered the push after a minute, Pushary calls, reads the request and sends your spoken answer back to Hermes.
-- **How do I know when a Hermes task finishes or fails?** Each turn end is reported, and the push says whether the run finished or failed.
+- **How do I know when a Hermes task finishes or fails?** When one turn of five minutes or more ends and you are away from the computer, your phone gets the result. A turn that leaves a subagent or a background command running sends nothing, and the turn that picks up its result is timed on its own. A failed run is pushed at once.
 - **Can Hermes ask me a question while I'm away?** Yes. Hermes uses `pushary_ask` to send a yes or no, a choice or a short text question, and waits for your answer.
 - **Is it free?** The plugin is MIT. Phone delivery needs a Pushary plan, from $9.99 a month on the web. New customers start with a 3-day trial, card required.
 
@@ -107,7 +107,7 @@ from its own virtualenv. There, you can install the package with that
 virtualenv's Python and add `pushary` to `plugins.enabled`:
 
 ```bash
-~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.27
+~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.28
 ```
 
 ## Setup
@@ -143,7 +143,9 @@ setup and the Mac app keep it.
   Touch ID or the passcode, and the notification offers Deny only. Hermes's usual four-choice approval keeps its choices, and
   the `… [truncated]` mark at the end of the command is the only sign of the
   cut. When Hermes marks a turn as failed, the reason it stopped, redacted the
-  same way.
+  same way. From plugin 1.0.28, when a turn on your own computer ends cleanly, up to
+  200 characters of Hermes's final reply, redacted the same way, for the session
+  list and the finished notice.
 - **Machine id.** `~/.pushary/machine-id` when it exists, so Hermes and your
   other agents count as one machine. Otherwise a hash of the hostname.
 - **Files.** Messages queued in the Pushary app wait in
@@ -368,10 +370,11 @@ Each gated call is a plain yes or no. An answer covers one call with exactly tho
 Each turn end is reported to Pushary. When Hermes marks a turn as failed, the
 report carries the reason, and the push for that turn says the run failed
 instead of that it finished. Tool calls that fail along the way are counted, not
-pushed. Set `PUSHARY_AUTO_NOTIFY_SESSION_END=1` to also get one notification
+pushed. A clean turn of five minutes or more on your own computer sends its result
+once you are away from it. Set `PUSHARY_AUTO_NOTIFY_SESSION_END=1` to also get one notification
 when a session finishes, with its tool and error counts.
 
-Gated argument summaries, targets and the reason a turn failed use Hermes's forced secret
+Gated argument summaries, targets, the reason a turn failed and the final reply use Hermes's forced secret
 redaction before truncation or transmission to pushary.com. If the host
 redactor is unavailable or fails, the detail is omitted.
 

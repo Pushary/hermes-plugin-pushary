@@ -16,7 +16,7 @@ def _accepted_fields(params, accepted):
     return {key: params[key] for key in accepted if params.get(key) is not None}
 
 
-def pushary_notify(params, **kwargs):
+def pushary_notify(params, session_id=None, **kwargs):
     title = params.get("title", "")
     body = params.get("body", "")
     agent_name = identity.labelled_agent_name(params.get("agent_name"))
@@ -36,7 +36,7 @@ def pushary_notify(params, **kwargs):
             body,
             agent_name=agent_name,
             context=context,
-            **_accepted_fields(params, api.IDENTITY_PARAM_NAMES),
+            **{"session_id": session_id, **_accepted_fields(params, api.IDENTITY_PARAM_NAMES)},
         )
         return json.dumps(result)
     except Exception as e:

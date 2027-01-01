@@ -1,3 +1,4 @@
+import importlib
 import os
 
 TRANSPORT_NAME = "pushary"
@@ -156,3 +157,38 @@ def terminal_config():
 def pushary_is_selected_transport():
     selected = _section(_config(), "security", "approval").get("transport")
     return str(selected or "").strip().lower() == TRANSPORT_NAME
+
+
+DELEGATION_MODULES = ("agent.subagents.background", "tools.async_delegation")
+PROCESS_NOTICE_MODULES = (
+    ("agent.completion_notices.awaiting", "terminal_backends.process_registry"),
+    ("tools.process_registry_awaiting", "tools.process_registry"),
+)
+
+
+def _first_importable(names):
+    for name in names:
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    return None
+
+
+def _delegations_left(session_id):
+    return 1 if _first_importable(DELEGATION_MODULES).has_live_for_session(parent_session_id=session_id) else 0
+
+
+def _processes_left(task_id):
+    for awaiting_name, registry_name in PROCESS_NOTICE_MODULES:
+        awaiting, registry = _first_importable((awaiting_name,)), _first_importable((registry_name,))
+        if awaiting and registry:
+            return 1 if awaiting.awaits_notification(registry.process_registry, [task_id]) else 0
+    raise LookupError("this Hermes does not say which background processes report back")
+
+
+def background_work_left(session_id, task_id):
+    try:
+        return _delegations_left(session_id) + _processes_left(task_id)
+    except Exception:
+        return None

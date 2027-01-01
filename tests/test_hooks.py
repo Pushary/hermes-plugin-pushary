@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import pushary_plugin as plugin
-from pushary_plugin import agent_bus, api, approval, gate, history, host, identity, installation, tools
+from pushary_plugin import agent_bus, api, approval, gate, history, host, identity, installation, tools, turn_result
 
 REAL_GATE_BUDGET = host.gate_budget_seconds
 TEST_GATE_BUDGET_SECONDS = 0.3
@@ -87,12 +87,14 @@ class FakeRequest:
 
 
 def reset_state():
+    turn_result._sessions_between_turns.clear()
     plugin._session_totals.update(tools=0, errors=0)
     plugin._last_turn.update(completed=False, interrupted=False)
     plugin._plugin_activity.update(attempted=True)
     identity.forget_session()
     gate._questions.clear()
     gate._ended_turns.clear()
+    turn_result._results.clear()
 
 
 class _FakePushary:
@@ -161,7 +163,7 @@ class RegistrationTest(unittest.TestCase):
         plugin.register(ctx)
         self.assertEqual(
             ctx.hooks,
-            ["pre_llm_call", "pre_tool_call", "post_tool_call", "on_session_start",
+            ["pre_llm_call", "post_llm_call", "pre_tool_call", "post_tool_call", "on_session_start",
              "on_session_end", "on_session_finalize", "pre_approval_request", "post_approval_response"],
         )
 
@@ -1174,7 +1176,7 @@ class FailedTurnTest(unittest.TestCase):
         self.end_turn(completed=False, failed=True, interrupted=False,
                       turn_exit_reason="all_retries_exhausted_no_response")
         self.events.assert_called_once_with("session_end", "s1", can_drain=False,
-                                            error="all_retries_exhausted_no_response")
+                                            error="all_retries_exhausted_no_response", action=turn_result.NO_RESULT)
 
     def test_the_reason_is_redacted_and_kept_short(self):
         self.end_turn(completed=False, failed=True, interrupted=False,
@@ -1188,12 +1190,12 @@ class FailedTurnTest(unittest.TestCase):
             self.end_turn(completed=False, failed=True, interrupted=False,
                           turn_exit_reason="repeated_outer_errors(401 sk-secret)")
         self.events.assert_called_once_with("session_end", "s1", can_drain=False,
-                                            error=plugin.FAILED_TURN_WITHOUT_REASON)
+                                            error=plugin.FAILED_TURN_WITHOUT_REASON, action=turn_result.NO_RESULT)
 
     def test_a_failed_turn_without_a_reason_still_carries_an_error(self):
         self.end_turn(completed=False, failed=True, interrupted=False, turn_exit_reason="  ")
         self.events.assert_called_once_with("session_end", "s1", can_drain=False,
-                                            error=plugin.FAILED_TURN_WITHOUT_REASON)
+                                            error=plugin.FAILED_TURN_WITHOUT_REASON, action=turn_result.NO_RESULT)
 
     def test_completed_interrupted_and_flagless_turn_ends_carry_no_error(self):
         for turn in (
@@ -1204,7 +1206,7 @@ class FailedTurnTest(unittest.TestCase):
             with self.subTest(turn=turn):
                 self.events.reset_mock()
                 self.end_turn(**turn)
-                self.events.assert_called_once_with("session_end", "s1", can_drain=False, error=None)
+                self.events.assert_called_once_with("session_end", "s1", can_drain=False, error=None, action=turn_result.NO_RESULT)
 
     def test_without_an_api_key_a_failed_turn_reports_nothing(self):
         os.environ.pop("PUSHARY_API_KEY")
@@ -1214,6 +1216,107 @@ class FailedTurnTest(unittest.TestCase):
             self.end_turn(completed=False, failed=True, interrupted=False,
                           turn_exit_reason="repeated_outer_errors")
         self.events.assert_not_called()
+
+
+class FinishedTurnTest(unittest.TestCase):
+    RESULT = "Moved the importer.\n\nAll 41 tests pass."
+
+    def setUp(self):
+        reset_state()
+        os.environ["PUSHARY_API_KEY"] = "pk_test.sk_test"
+        self.addCleanup(os.environ.pop, "PUSHARY_API_KEY", None)
+        for target, name, options in (
+            (api, "agent_event", {"return_value": {}}),
+            (host, "background_work_left", {"return_value": 0}),
+            (plugin, "_redact_outbound_text", {"side_effect": lambda text: text.replace("sk-secret", "[redacted]")}),
+        ):
+            patcher = mock.patch.object(target, name, **options)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+
+    def finish(self, response=RESULT, turn="u1", **ending):
+        if response is not None:
+            plugin._on_post_llm_call(session_id="s1", turn_id=turn, assistant_response=response)
+        plugin._on_session_end(**{"session_id": "s1", "task_id": "t1", "turn_id": turn, "platform": "cli",
+                                  "completed": True, "failed": False, "interrupted": False, **ending})
+        return self.agent_event.call_args.kwargs.get("action")
+
+    def assertNoResult(self, action):
+        self.assertEqual(action, turn_result.NO_RESULT)
+
+    def test_a_finished_turn_carries_what_hermes_said_on_one_line(self):
+        for platform in ("cli", "tui", "desktop", "local"):
+            self.assertEqual(self.finish(platform=platform), "Moved the importer. All 41 tests pass.")
+
+    def test_the_result_is_redacted_and_kept_short(self):
+        action = self.finish("key sk-secret " + "x" * 500)
+        self.assertTrue(action.startswith("key [redacted] x"))
+        self.assertEqual(len(action), turn_result.RESULT_MAX_LENGTH)
+
+    def test_a_turn_that_is_not_a_finished_local_run_carries_no_result(self):
+        for ending in ({"interrupted": True, "completed": False}, {"failed": True, "completed": False}, {"completed": False},
+                       {"platform": "subagent"}, {"platform": "telegram"}, {"platform": "cron"}, {"platform": None}):
+            with self.subTest(ending=ending):
+                self.assertNoResult(self.finish(**ending))
+        self.assertNoResult(self.finish(None))
+        self.assertNoResult(self.finish("  "))
+
+    def test_a_result_is_used_once_and_only_by_its_own_turn(self):
+        plugin._on_post_llm_call(turn_id="other", assistant_response="Another session")
+        self.assertNoResult(self.finish(None))
+        self.assertEqual(self.finish(), "Moved the importer. All 41 tests pass.")
+        self.assertNoResult(self.finish(None))
+
+    def test_closing_the_window_after_a_finished_turn_does_not_report_a_second_end(self):
+        closing = {"session_id": "s1", "completed": False, "interrupted": True, "platform": "tui"}
+        self.assertEqual(self.finish(), "Moved the importer. All 41 tests pass.")
+        self.agent_event.reset_mock()
+        plugin._on_session_end(**closing)
+        self.agent_event.assert_not_called()
+
+        with mock.patch.object(plugin, "_agent_bus_context", return_value=None), \
+                mock.patch.object(history, "start_history"):
+            plugin._on_pre_llm_call(session_id="s1")
+        self.agent_event.reset_mock()
+        plugin._on_session_end(**closing)
+        self.assertEqual([call.args[0] for call in self.agent_event.call_args_list], ["session_end"])
+
+    def test_remembered_turn_ends_are_bounded(self):
+        for session in range(turn_result.REMEMBERED_SESSION_LIMIT + 5):
+            turn_result.remember_turn_end(f"s{session}")
+        self.assertEqual(len(turn_result._sessions_between_turns), turn_result.REMEMBERED_SESSION_LIMIT)
+
+    def test_background_work_that_reports_back_is_a_pause_not_an_end(self):
+        self.background_work_left.return_value = 1
+        self.assertEqual(self.finish(), "Paused with 1 background task still running")
+        self.background_work_left.assert_called_with("s1", "t1")
+        self.background_work_left.return_value = 2
+        self.assertEqual(self.finish(), "Paused with 2 background tasks still running")
+
+    def test_a_host_that_cannot_say_what_is_still_running_gets_no_result(self):
+        self.background_work_left.return_value = None
+        self.assertNoResult(self.finish())
+
+    def test_a_result_the_host_could_not_redact_is_never_sent(self):
+        self._redact_outbound_text.side_effect = lambda text: plugin.REDACTION_UNAVAILABLE
+        self.assertNoResult(self.finish())
+
+    def test_remembered_results_are_bounded(self):
+        for turn in range(turn_result.REMEMBERED_RESULT_LIMIT + 5):
+            turn_result.remember(f"t{turn}", "text")
+        self.assertEqual(len(turn_result._results), turn_result.REMEMBERED_RESULT_LIMIT)
+
+    def test_a_prompt_is_reported_for_its_own_session_while_another_one_runs_in_the_same_process(self):
+        with mock.patch.object(plugin, "_agent_bus_context", side_effect=lambda *_: None), \
+                mock.patch.object(history, "start_history", side_effect=lambda *_: identity.remember_session("other")):
+            plugin._on_pre_llm_call(session_id="s1")
+        self.agent_event.assert_called_once_with("user_prompt", "s1", can_drain=True)
+
+    def test_a_completion_notice_names_the_session_that_sent_it(self):
+        identity.remember_session("other")
+        with mock.patch.object(api, "_mcp_call", return_value={}) as call:
+            tools.pushary_notify({"title": "Done", "body": "Built", "context_type": "task_complete"}, session_id="s1")
+        self.assertEqual(call.call_args.args[1]["sessionId"], "s1")
 
 
 class SessionCommandTest(unittest.TestCase):
@@ -1230,7 +1333,7 @@ class SessionCommandTest(unittest.TestCase):
     def test_turn_end_reports_idle_before_session_teardown(self):
         with mock.patch.object(api, "agent_event", return_value={}) as report:
             plugin._on_session_end(session_id="s1", completed=True)
-        report.assert_called_once_with("session_end", "s1", can_drain=False, error=None)
+        report.assert_called_once_with("session_end", "s1", can_drain=False, error=None, action=turn_result.NO_RESULT)
 
     def test_session_start_advertises_the_command_consumer(self):
         with mock.patch.object(api, "agent_event", return_value={}) as report:

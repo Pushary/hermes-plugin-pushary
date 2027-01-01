@@ -116,6 +116,18 @@ class _SlowPushary:
 
 
 @requires_hermes
+class BackgroundWorkContractTest(unittest.TestCase):
+    def test_hermes_answers_whether_a_turn_left_background_work(self):
+        self.assertEqual(host.background_work_left("no-such-session", "no-such-task"), 0)
+
+    def test_a_running_delegation_counts_as_background_work(self):
+        background = host._first_importable(host.DELEGATION_MODULES)
+        with mock.patch.dict(background._records, {"d1": {"status": "running", "parent_session_id": "s1"}}):
+            self.assertEqual(host.background_work_left("s1", "t1"), 1)
+            self.assertEqual(host.background_work_left("s2", "t1"), 0)
+
+
+@requires_hermes
 class GatedCallContractTest(unittest.TestCase):
     PENDING = {"correlationId": "c1", "answered": False, "nextAction": "wait_for_answer"}
 

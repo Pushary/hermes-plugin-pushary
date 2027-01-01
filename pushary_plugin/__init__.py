@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import agent_bus, api, approval, approval_coverage, gate, history, host, identity, installation, schemas, shared_rules, tools
+from . import agent_bus, api, approval, approval_coverage, gate, history, host, identity, installation, schemas, shared_rules, tools, turn_result
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +110,7 @@ def register(ctx):
 
     hooks = {
         "pre_llm_call": _on_pre_llm_call,
+        "post_llm_call": _on_post_llm_call,
         "pre_tool_call": _on_pre_tool_call,
         "post_tool_call": _on_post_tool_call,
         "on_session_start": _on_session_start,
@@ -496,10 +497,10 @@ def _report_plugin_active_once(session_id):
     return report
 
 
-def _instruction_context():
-    if not api.is_configured() or not identity.session_id():
+def _instruction_context(session_id):
+    if not api.is_configured() or not session_id:
         return None
-    result = api.agent_event("user_prompt", identity.session_id(), can_drain=True)
+    result = api.agent_event("user_prompt", session_id, can_drain=True)
     command = result.get("pendingCommand") if isinstance(result, dict) else None
     if not isinstance(command, str) or not command.strip():
         return None
@@ -523,18 +524,23 @@ def _agent_bus_context(session_id, parent_session_id, platform):
 
 def _on_pre_llm_call(session_id=None, **kwargs):
     identity.remember_session(session_id)
+    turn_result.forget_turn_end(session_id or identity.session_id())
     parent_session_id = kwargs.get("parent_session_id")
     history.start_history(session_id, parent_session_id)
     bus_context = _agent_bus_context(session_id, parent_session_id, kwargs.get("platform"))
-    parts = [part for part in (_instruction_context(), bus_context) if part]
+    parts = [part for part in (_instruction_context(session_id or identity.session_id()), bus_context) if part]
     return {"context": "\n\n".join(parts)} if parts else None
 
 
-def _report_session_event(event, session_id, can_drain=False, error=None):
+def _on_post_llm_call(turn_id=None, assistant_response=None, **kwargs):
+    turn_result.remember(turn_id, assistant_response)
+
+
+def _report_session_event(event, session_id, can_drain=False, error=None, action=None):
     if not api.is_configured() or not session_id:
         return
     try:
-        api.agent_event(event, session_id, can_drain=can_drain, error=error)
+        api.agent_event(event, session_id, can_drain=can_drain, error=error, **({"action": action} if action else {}))
     except Exception:
         pass
 
@@ -548,6 +554,19 @@ def _turn_failure_reason(failed, interrupted, turn_exit_reason):
     return reason[:FAILED_TURN_REASON_MAX_LENGTH]
 
 
+def _finished_turn_action(session_id, turn_id, platform, task_id, ended_cleanly):
+    response = turn_result.take(turn_id)
+    if not ended_cleanly or not turn_result.is_local_surface(platform):
+        return turn_result.NO_RESULT
+    summary = turn_result.summary_of(response, _redact_outbound_text)
+    if summary is None or summary == REDACTION_UNAVAILABLE:
+        return turn_result.NO_RESULT
+    pending = host.background_work_left(session_id, task_id)
+    if pending is None:
+        return turn_result.NO_RESULT
+    return turn_result.paused_action(pending) if pending else summary
+
+
 def _withdraw_gated_questions(session_id, turn_id):
     try:
         gate.withdraw_turn(session_id, turn_id)
@@ -556,14 +575,20 @@ def _withdraw_gated_questions(session_id, turn_id):
 
 
 def _on_session_end(session_id=None, completed=False, interrupted=False, failed=False,
-                    turn_exit_reason=None, turn_id=None, **kwargs):
+                    turn_exit_reason=None, turn_id=None, platform=None, task_id=None, **kwargs):
     identity.remember_session(session_id)
     _withdraw_gated_questions(session_id, turn_id)
     _last_turn.update(completed=bool(completed), interrupted=bool(interrupted))
+    ended_session = session_id or identity.session_id()
+    if not turn_id and turn_result.is_between_turns(ended_session):
+        return
+    if turn_id:
+        turn_result.remember_turn_end(ended_session)
     _report_session_event(
         "session_end",
-        session_id or identity.session_id(),
+        ended_session,
         error=_turn_failure_reason(failed, interrupted, turn_exit_reason),
+        action=_finished_turn_action(session_id, turn_id, platform, task_id, completed and not failed and not interrupted),
     )
 
 
@@ -572,6 +597,7 @@ def _on_session_finalize(session_id=None, **kwargs):
     agent_bus.leave(session_id or identity.session_id())
     history.stop_history(session_id or identity.session_id())
     _report_session_event("session_closed", session_id or identity.session_id())
+    turn_result.forget_turn_end(session_id or identity.session_id())
     tool_count = _session_totals["tools"]
     error_count = _session_totals["errors"]
     _session_totals.update(tools=0, errors=0)
