@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import agent_bus, api, approval, approval_coverage, gate, history, host, identity, installation, schemas, shared_rules, tools, turn_result
+from . import agent_bus, api, approval, approval_coverage, gate, history, host, identity, installation, schemas, shared_rules, tools, turn_origin, turn_result
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +122,7 @@ def register(ctx):
     for hook_name, callback in hooks.items():
         ctx.register_hook(hook_name, callback)
 
+    turn_origin.remember_host(ctx)
     transport = _register_approval_transport(ctx)
     _register_system_prompt_section(ctx)
 
@@ -497,10 +498,12 @@ def _report_plugin_active_once(session_id):
     return report
 
 
-def _instruction_context(session_id):
+def _instruction_context(session_id, prompt_origin):
     if not api.is_configured() or not session_id:
         return None
-    result = api.agent_event("user_prompt", session_id, can_drain=True)
+    result = api.agent_event(
+        "user_prompt", session_id, can_drain=True, **({"prompt_origin": prompt_origin} if prompt_origin else {})
+    )
     command = result.get("pendingCommand") if isinstance(result, dict) else None
     if not isinstance(command, str) or not command.strip():
         return None
@@ -522,13 +525,20 @@ def _agent_bus_context(session_id, parent_session_id, platform):
         return None
 
 
+def _prompt_origin(platform, conversation_history):
+    return turn_origin.prompt_origin(conversation_history) if turn_result.is_local_surface(platform) else None
+
+
 def _on_pre_llm_call(session_id=None, **kwargs):
     identity.remember_session(session_id)
     turn_result.forget_turn_end(session_id or identity.session_id())
     parent_session_id = kwargs.get("parent_session_id")
     history.start_history(session_id, parent_session_id)
     bus_context = _agent_bus_context(session_id, parent_session_id, kwargs.get("platform"))
-    parts = [part for part in (_instruction_context(session_id or identity.session_id()), bus_context) if part]
+    instruction = _instruction_context(
+        session_id or identity.session_id(), _prompt_origin(kwargs.get("platform"), kwargs.get("conversation_history"))
+    )
+    parts = [part for part in (instruction, bus_context) if part]
     return {"context": "\n\n".join(parts)} if parts else None
 
 
@@ -558,13 +568,15 @@ def _finished_turn_action(session_id, turn_id, platform, task_id, ended_cleanly)
     response = turn_result.take(turn_id)
     if not ended_cleanly or not turn_result.is_local_surface(platform):
         return turn_result.NO_RESULT
-    summary = turn_result.summary_of(response, _redact_outbound_text)
-    if summary is None or summary == REDACTION_UNAVAILABLE:
-        return turn_result.NO_RESULT
     pending = host.background_work_left(session_id, task_id)
     if pending is None:
         return turn_result.NO_RESULT
-    return turn_result.paused_action(pending) if pending else summary
+    if pending:
+        return turn_result.paused_action(pending)
+    if host.says_nothing_on_purpose(response):
+        return turn_result.NO_RESULT
+    summary = turn_result.summary_of(response, _redact_outbound_text)
+    return turn_result.NO_RESULT if summary in (None, REDACTION_UNAVAILABLE) else summary
 
 
 def _withdraw_gated_questions(session_id, turn_id):

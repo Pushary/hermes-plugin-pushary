@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import pushary_plugin as plugin
-from pushary_plugin import agent_bus, api, approval, gate, history, host, identity, installation, tools, turn_result
+from pushary_plugin import agent_bus, api, approval, gate, history, host, identity, installation, tools, turn_origin, turn_result
 
 REAL_GATE_BUDGET = host.gate_budget_seconds
 TEST_GATE_BUDGET_SECONDS = 0.3
@@ -87,6 +87,7 @@ class FakeRequest:
 
 
 def reset_state():
+    turn_origin.remember_host(None)
     turn_result._sessions_between_turns.clear()
     plugin._session_totals.update(tools=0, errors=0)
     plugin._last_turn.update(completed=False, interrupted=False)
@@ -1293,6 +1294,16 @@ class FinishedTurnTest(unittest.TestCase):
         self.background_work_left.return_value = 2
         self.assertEqual(self.finish(), "Paused with 2 background tasks still running")
 
+    def test_an_empty_reply_while_work_still_runs_is_a_pause(self):
+        self.background_work_left.return_value = 1
+        for reply in (None, "  ", "[SILENT]"):
+            self.assertEqual(self.finish(reply), "Paused with 1 background task still running")
+
+    def test_a_reply_hermes_keeps_silent_is_no_result(self):
+        with mock.patch.object(host, "says_nothing_on_purpose", side_effect=lambda reply: reply == "[SILENT]"):
+            self.assertNoResult(self.finish("[SILENT]"))
+            self.assertEqual(self.finish(), "Moved the importer. All 41 tests pass.")
+
     def test_a_host_that_cannot_say_what_is_still_running_gets_no_result(self):
         self.background_work_left.return_value = None
         self.assertNoResult(self.finish())
@@ -1317,6 +1328,69 @@ class FinishedTurnTest(unittest.TestCase):
         with mock.patch.object(api, "_mcp_call", return_value={}) as call:
             tools.pushary_notify({"title": "Done", "body": "Built", "context_type": "task_complete"}, session_id="s1")
         self.assertEqual(call.call_args.args[1]["sessionId"], "s1")
+
+
+class PromptOriginTest(unittest.TestCase):
+    TYPED = {"role": "user", "content": "fix the importer"}
+
+    def setUp(self):
+        reset_state()
+        self.addCleanup(reset_state)
+        os.environ["PUSHARY_API_KEY"] = "pk_test.sk_test"
+        self.addCleanup(os.environ.pop, "PUSHARY_API_KEY", None)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for target, name, options in (
+            (api, "PENDING_DIR", {"new": Path(directory.name)}),
+            (plugin, "_agent_bus_context", {"return_value": None}),
+            (history, "start_history", {}),
+        ):
+            patcher = mock.patch.object(target, name, **options)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sent(self, **turn):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b"{}"
+        with mock.patch.object(api.urllib.request, "urlopen", return_value=response) as urlopen:
+            plugin._on_pre_llm_call(**{"session_id": "s1", "platform": "cli", **turn})
+        return json.loads(urlopen.call_args.args[0].data)
+
+    def host_names(self, producer):
+        turn_origin.remember_host(types.SimpleNamespace(turn_origin=lambda: producer))
+
+    def test_a_result_the_host_names_is_marked_as_background_work(self):
+        for producer in ("process_notification", "delegation_result"):
+            self.host_names(producer)
+            self.assertEqual(self.sent(conversation_history=[self.TYPED])["promptOrigin"], "background_work")
+
+    def test_a_result_labelled_in_the_terminal_is_marked_as_background_work(self):
+        for label in ("process_complete", "async_delegation_complete"):
+            newest = {"role": "user", "content": "[done]", "display_kind": label}
+            self.assertEqual(self.sent(conversation_history=[self.TYPED, newest])["promptOrigin"], "background_work")
+
+    def test_every_other_prompt_counts_as_a_person(self):
+        for producer in (None, "kanban_wake", "something new", ["delegation_result"]):
+            self.host_names(producer)
+            self.assertNotIn("promptOrigin", self.sent(conversation_history=[self.TYPED]))
+        turn_origin.remember_host(types.SimpleNamespace(turn_origin=mock.Mock(side_effect=RuntimeError("no gateway"))))
+        earlier_result = {"role": "user", "content": "[done]", "display_kind": "process_complete"}
+        for conversation in (
+            None, [], "text", [None], [self.TYPED], [earlier_result, self.TYPED],
+            [{**self.TYPED, "display_kind": "hidden"}], [{**self.TYPED, "display_kind": ["process_complete"]}],
+            [{"role": "assistant", "display_kind": "process_complete"}],
+        ):
+            with self.subTest(conversation=conversation):
+                self.assertNotIn("promptOrigin", self.sent(conversation_history=conversation))
+
+    def test_a_chat_prompt_always_counts_as_a_person(self):
+        self.host_names("process_notification")
+        for platform in ("telegram", "slack", "subagent", None):
+            self.assertNotIn("promptOrigin", self.sent(platform=platform))
+
+    def test_a_host_that_cannot_name_producers_still_loads(self):
+        turn_origin.remember_host(types.SimpleNamespace())
+        self.assertNotIn("promptOrigin", self.sent())
 
 
 class SessionCommandTest(unittest.TestCase):

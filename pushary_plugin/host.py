@@ -192,3 +192,12 @@ def background_work_left(session_id, task_id):
         return _delegations_left(session_id) + _processes_left(task_id)
     except Exception:
         return None
+
+
+def says_nothing_on_purpose(response):
+    try:
+        from gateway.response_filters import is_intentional_silence_response
+
+        return is_intentional_silence_response(response)
+    except Exception:
+        return False

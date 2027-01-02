@@ -217,7 +217,7 @@ def report_plugin_active(session_id):
         return False
 
 
-def agent_event(event, session_id, can_drain=False, error=None, action=None):
+def agent_event(event, session_id, can_drain=False, error=None, action=None, prompt_origin=None):
     """Report a Hermes session and pick up a queued notch instruction."""
     try:
         pending = _read_pending(session_id) if can_drain else None
@@ -231,6 +231,7 @@ def agent_event(event, session_id, can_drain=False, error=None, action=None):
             "skipCommandDrain": pending is not None,
             **({"error": error} if error else {}),
             **({"action": action} if action else {}),
+            **({"promptOrigin": prompt_origin} if prompt_origin else {}),
         })
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = resp.read().decode("utf-8")

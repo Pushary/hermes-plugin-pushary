@@ -14,7 +14,7 @@ Built for Hermes Agent and Hermes Desktop. The same Pushary account also covers 
 
 - **How do I approve Hermes commands from my phone?** Run `npx -y pushary@latest setup --agents hermes`. Hermes's dangerous-command prompt then goes to your phone with the same choices: allow once, allow for this session, always allow, or deny.
 - **Can Hermes call my phone when it needs an approval?** Yes, on Agent, Agent Pro and Team. Turn on calls and confirm your number. If you haven't answered the push after a minute, Pushary calls, reads the request and sends your spoken answer back to Hermes.
-- **How do I know when a Hermes task finishes or fails?** When one turn of five minutes or more ends and you are away from the computer, your phone gets the result. A turn that leaves a subagent or a background command running sends nothing, and the turn that picks up its result is timed on its own. A failed run is pushed at once.
+- **How do I know when a Hermes task finishes or fails?** When one turn of five minutes or more ends and you are away from the computer, your phone gets the result. A turn that leaves a subagent or a background command running sends nothing yet. Time counts from the start of that turn, so the result comes once the whole run is done. A failed run is pushed at once.
 - **Can Hermes ask me a question while I'm away?** Yes. Hermes uses `pushary_ask` to send a yes or no, a choice or a short text question, and waits for your answer.
 - **Is it free?** The plugin is MIT. Phone delivery needs a Pushary plan, from $9.99 a month on the web. New customers start with a 3-day trial, card required.
 
@@ -107,7 +107,7 @@ from its own virtualenv. There, you can install the package with that
 virtualenv's Python and add `pushary` to `plugins.enabled`:
 
 ```bash
-~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.28
+~/.hermes/hermes-agent/venv/bin/python -m pip install hermes-plugin-pushary==1.0.29
 ```
 
 ## Setup

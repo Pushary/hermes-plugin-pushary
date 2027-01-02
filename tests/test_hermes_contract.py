@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import pushary_plugin as plugin
-from pushary_plugin import api, approval, approval_coverage, approval_ledger, desktop_contract, gate, host, identity, installation
+from pushary_plugin import api, approval, approval_coverage, approval_ledger, desktop_contract, gate, host, identity, installation, turn_origin
 
 SANDBOX_HERMES_HOME = tempfile.TemporaryDirectory(prefix="pushary-hermes-home-")
 
@@ -125,6 +125,40 @@ class BackgroundWorkContractTest(unittest.TestCase):
         with mock.patch.dict(background._records, {"d1": {"status": "running", "parent_session_id": "s1"}}):
             self.assertEqual(host.background_work_left("s1", "t1"), 1)
             self.assertEqual(host.background_work_left("s2", "t1"), 0)
+
+    def test_hermes_says_which_replies_are_silent_on_purpose(self):
+        self.assertTrue(host.says_nothing_on_purpose("[SILENT]"))
+        for reply in ("All done.", "", None):
+            self.assertFalse(host.says_nothing_on_purpose(reply))
+
+    def test_hermes_names_the_background_results_we_mark(self):
+        from gateway.platforms.event import TURN_ORIGINS, MessageEvent
+        from gateway.session_context import clear_session_vars, set_session_vars
+
+        self.assertLessEqual(turn_origin.BACKGROUND_PRODUCERS, TURN_ORIGINS)
+        self.addCleanup(turn_origin.remember_host, None)
+        turn_origin.remember_host(hermes_plugins.PluginContext.__new__(hermes_plugins.PluginContext))
+
+        def origin_of_a_turn_by(producer):
+            event = MessageEvent(text="[done]")
+            event.set_turn_origin(producer)
+            tokens = set_session_vars(platform="local", chat_id="s", session_key="s", session_id="s", turn_event=event)
+            try:
+                return turn_origin.prompt_origin([])
+            finally:
+                clear_session_vars(tokens)
+
+        for producer in turn_origin.BACKGROUND_PRODUCERS:
+            self.assertEqual(contextvars.Context().run(origin_of_a_turn_by, producer), turn_origin.BACKGROUND_WORK)
+        self.assertIsNone(contextvars.Context().run(origin_of_a_turn_by, None))
+
+    def test_hermes_labels_the_background_results_we_mark_in_the_terminal(self):
+        from agent.completion_notices import rendering
+
+        delegation = rendering.TimelineNotification.for_delegation("[done]", {"type": "async_delegation"})
+        self.assertEqual(
+            {rendering.PROCESS_COMPLETE_DISPLAY_KIND, delegation.display_kind}, turn_origin.BACKGROUND_MESSAGE_LABELS
+        )
 
 
 @requires_hermes
